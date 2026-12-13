@@ -51,10 +51,10 @@ on:
         type: boolean
         default: true
 
-# Serialize builds for the same tag so two runs never race on OBS / Release
-# uploads. Non-tag runs (PRs, branch dispatches) get a unique group and run freely.
+# Serialize builds for the same tag or dispatched CANN image so two runs never
+# race on OBS / Release uploads. PR checks get a unique group and run freely.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || github.run_id }}
+  group: ci-${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || (github.event_name == 'workflow_dispatch' && (inputs.build_image || 'default') || github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -69,7 +69,7 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Run L1 unit tests
-        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py tests/test_compiler_selection.py
+        run: pytest -sv tests/test_manifest_and_patches.py tests/test_publish_obs.py tests/test_install_deps.py tests/test_system_deps.py tests/test_package_selection.py tests/test_parse_cann_image.py tests/test_select_packages.py tests/test_compiler_selection.py tests/test_watch_vllm_ascend.py
 
   l2-l3-cpu-build:
     name: L2/L3 Pure-CPU Wheels & JIT Cache Build

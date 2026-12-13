@@ -1,0 +1,57 @@
+name: Watch vllm-ascend A5 CANN PRs
+
+on:
+  schedule:
+    # Poll open PRs on vllm-project/vllm-ascend touching Dockerfile.a5* every 30 minutes.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Inspect matching PRs and print actions without dispatching CI"
+        type: boolean
+        default: false
+      lookback_days:
+        description: "Ignore open PRs not updated within the last N days"
+        type: string
+        default: "3"
+      max_dispatches:
+        description: "Maximum number of CI builds to dispatch in this run"
+        type: string
+        default: "2"
+
+concurrency:
+  group: watch-vllm-ascend
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Poll vllm-ascend A5 CANN upgrades
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Required for GITHUB_TOKEN to dispatch ci.yml within this repository.
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scan open PRs and dispatch missing CANN builds
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || '3' }}
+          MAX_DISPATCHES: ${{ inputs.max_dispatches || '2' }}
+        run: |
+          ARGS=(
+            --target-repo "${GITHUB_REPOSITORY}"
+            --target-workflow ci.yml
+            --target-ref main
+            --lookback-days "${LOOKBACK_DAYS}"
+            --max-dispatches "${MAX_DISPATCHES}"
+          )
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 scripts/watch_vllm_ascend.py "${ARGS[@]}"
