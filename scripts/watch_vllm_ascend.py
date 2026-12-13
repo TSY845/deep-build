@@ -16,6 +16,7 @@ Design goals:
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import os
@@ -42,6 +43,7 @@ TARGET_WORKFLOW = "ci.yml"
 TARGET_REF = "main"
 
 WATCHED_DOCKERFILES = frozenset({"Dockerfile.a5", "Dockerfile.a5.openEuler"})
+DEEP_BUILD_DOCKERFILE_MARKERS = ("deep-jit-cache-a5", "deep-gemm-ascend")
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
 
 TRUSTED_CANN_REPOS = frozenset(
@@ -497,6 +499,38 @@ def list_candidate_prs(
     return candidates, truncated
 
 
+def dockerfile_uses_deep_build(content: str) -> bool:
+    """Return True if a Dockerfile actively installs deep-build wheels (ignoring comments)."""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if any(marker in stripped for marker in DEEP_BUILD_DOCKERFILE_MARKERS):
+            return True
+    return False
+
+
+def fetch_pr_file_content(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    filename: str,
+    token: str,
+    *,
+    rest_fn=_github_rest_json,
+) -> str:
+    """Fetch a file's text content at ``refs/pull/<pr_number>/head``."""
+    quoted_path = urllib.parse.quote(filename, safe="/")
+    ref = urllib.parse.quote(f"refs/pull/{pr_number}/head", safe="")
+    status, payload = rest_fn(f"repos/{owner}/{repo}/contents/{quoted_path}?ref={ref}", token)
+    if status != 200 or not isinstance(payload, dict) or "content" not in payload:
+        raise WatcherError(f"Failed to fetch {filename} for PR #{pr_number}: HTTP {status}")
+    encoding = payload.get("encoding")
+    if encoding != "base64":
+        raise WatcherError(f"Unexpected encoding {encoding!r} for {filename} in PR #{pr_number}")
+    return base64.b64decode(payload["content"]).decode("utf-8", "replace")
+
+
 def extract_pr_cann_targets(
     owner: str,
     repo: str,
@@ -505,6 +539,7 @@ def extract_pr_cann_targets(
     *,
     manifest: dict,
     rest_fn=_github_rest_json,
+    file_content_fn=None,
 ) -> tuple[dict[str, dict], list[str]]:
     """Return ``({hk_swr_image: baseline}, warnings)`` for added ``+FROM`` lines in watched A5 Dockerfiles."""
     pr_number = pr["number"]
@@ -512,6 +547,9 @@ def extract_pr_cann_targets(
     files = pr.get("_rest_files")
     if files is None:
         files = list_pr_files(owner, repo, pr_number, token, rest_fn=rest_fn)
+    get_content = file_content_fn or (
+        lambda fname: fetch_pr_file_content(owner, repo, pr_number, fname, token, rest_fn=rest_fn)
+    )
 
     found: dict[str, dict] = {}
     warnings: list[str] = []
@@ -523,6 +561,7 @@ def extract_pr_cann_targets(
         if patch is None:
             warnings.append(f"PR #{pr_number} ({filename}): diff patch unavailable from GitHub API")
             continue
+        file_targets: dict[str, dict] = {}
         for raw_image in extract_added_from_images(patch):
             normalized = normalize_cann_build_image(raw_image, expected_python=expected_python)
             if normalized is None:
@@ -533,7 +572,14 @@ def extract_pr_cann_targets(
                     f"PR #{pr_number} ({filename}): skipped downgrade `{baseline['suffix']}` below manifest baseline"
                 )
                 continue
-            found[hk_image] = baseline
+            file_targets[hk_image] = baseline
+        if not file_targets:
+            continue
+        content = get_content(filename)
+        if not dockerfile_uses_deep_build(content):
+            print(f"[watch] PR #{pr_number} ({filename}): does not install deep-build wheels -> skip")
+            continue
+        found.update(file_targets)
     return found, warnings
 
 

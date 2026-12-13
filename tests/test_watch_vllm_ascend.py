@@ -323,7 +323,7 @@ def test_list_candidate_prs_filters_draft_branch_trust_and_multipage_rest() -> N
     assert [p["number"] for p in prs] == [101, 104]
     assert len(rest_calls) == 2
 
-    # extract_pr_cann_targets reuses cached _rest_files on PR #104 without refetching.
+    # extract_pr_cann_targets reuses cached _rest_files on PR #104 without refetching files list.
     found, warnings = watcher.extract_pr_cann_targets(
         "vllm-project",
         "vllm-ascend",
@@ -331,9 +331,37 @@ def test_list_candidate_prs_filters_draft_branch_trust_and_multipage_rest() -> N
         "tok",
         manifest=common.load_manifest(),
         rest_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not refetch")),
+        file_content_fn=lambda fname: 'RUN pip install "deep-jit-cache-a5===26.12.0+cann9.3.0.20261210144800.tl0115"\n',
     )
     assert warnings == []
     assert SAMPLE_HK_IMAGE in found
+
+
+def test_dockerfile_uses_deep_build_and_skips_non_deep_build_pr() -> None:
+    assert watcher.dockerfile_uses_deep_build('RUN pip install "deep-gemm-ascend===0.1.6"\n') is True
+    assert watcher.dockerfile_uses_deep_build('RUN pip install "deep-jit-cache-a5===26.12.0"\n') is True
+    assert watcher.dockerfile_uses_deep_build("# TODO: maybe add deep-jit-cache-a5 later\nFROM cann:9.3.0\n") is False
+    assert watcher.dockerfile_uses_deep_build("FROM cann:9.3.0\nRUN pip install tilelang\n") is False
+
+    pr = {
+        "number": 25550,
+        "_rest_files": [
+            {
+                "filename": "Dockerfile.a5",
+                "patch": f"+FROM {MAINLAND}:{SAMPLE_TAG}",
+            },
+        ],
+    }
+    found, warnings = watcher.extract_pr_cann_targets(
+        "vllm-project",
+        "vllm-ascend",
+        pr,
+        "tok",
+        manifest=common.load_manifest(),
+        file_content_fn=lambda fname: f"FROM {MAINLAND}:{SAMPLE_TAG}\nRUN pip install vllm\n",
+    )
+    assert found == {}
+    assert warnings == []
 
 
 def test_extract_pr_cann_targets_warns_on_downgrade_and_missing_patch() -> None:
