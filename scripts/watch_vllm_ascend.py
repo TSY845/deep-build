@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import http.client
 import json
 import os
 import re
@@ -43,7 +44,15 @@ TARGET_WORKFLOW = "ci.yml"
 TARGET_REF = "main"
 
 WATCHED_DOCKERFILES = frozenset({"Dockerfile.a5", "Dockerfile.a5.openEuler"})
-DEEP_BUILD_DOCKERFILE_MARKERS = ("deep-jit-cache-a5", "deep-gemm-ascend")
+DEEP_BUILD_INSTALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:deep-jit-cache-a5|deep-gemm-ascend)\s*(?:===|==|>=|<=|~=)\s*[^\s\"'#]+"
+)
+PIP_INSTALL_CMD_RE = re.compile(
+    r"^(?:RUN\s+)?(?:[A-Za-z0-9_./*|-]+\)\s+)?"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*"
+    r"(?:python3?(?:\.\d+)?\s+-m\s+)?pip3?\s+install\b"
+)
+MAX_DOCKERFILE_BYTES = 256 * 1024
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
 
 TRUSTED_CANN_REPOS = frozenset(
@@ -65,7 +74,7 @@ PYPI_BASE_URL = "https://repo.huaweicloud.com/ascend/repos/pypi"
 HTTP_TIMEOUT = 20
 
 ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
-FAILED_RUN_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure", "action_required"})
+FAILED_RUN_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 PUBLISH_JOB_NAME = "Publish wheels to Huawei OBS"
 
 # Match added FROM lines in unified diffs: `+FROM [--platform=...] <image> [AS stage]`
@@ -135,8 +144,13 @@ def _http_request(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
-        body = exc.read()
+        try:
+            body = exc.read()
+        except (TimeoutError, OSError, http.client.HTTPException):
+            body = b""
         return exc.code, body
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise WatcherError(f"HTTP {method} {url} failed: {exc}") from exc
 
 
 def _github_headers(token: str) -> dict[str, str]:
@@ -188,28 +202,38 @@ def is_supported_base_branch(base_ref: str) -> bool:
     return base_ref == "main" or base_ref.startswith("releases/")
 
 
+def _cann_sort_key(version: str, build: str) -> tuple:
+    """Return a total-order comparison key for a CANN ``(version, build)`` pair.
+
+    Ordering rules:
+    - Higher numeric ``(major, minor, patch)`` wins.
+    - Final release > prerelease (e.g. ``9.3.0`` > ``9.3.0-rc.1`` > ``9.3.0-beta.2`` > ``9.3.0-beta.1``).
+    - Formal release without timestamp > nightly build timestamp for the same version.
+    """
+    core = common.cann_version_core(version)
+    if "-" in version:
+        pre_raw = version.split("-", 1)[1].lower()
+        pre_parts: list[tuple[int, int | str]] = []
+        for token in re.split(r"[.-]", pre_raw):
+            if token.isdigit():
+                pre_parts.append((0, int(token)))
+            else:
+                pre_parts.append((1, token))
+        release_rank = 0
+        pre_key = tuple(pre_parts)
+    else:
+        release_rank = 1
+        pre_key = ()
+    build_key = (0, build) if build else (1, "")
+    return (core, release_rank, pre_key, build_key)
+
+
 def is_cann_at_least_baseline(version: str, build: str, manifest: dict) -> bool:
     """Return True if ``(version, build)`` is not a downgrade below ``manifest.json``."""
     target = manifest["target"]
     base_ver = target["cann"]
     base_build = target.get("cann_build") or ""
-
-    cand_core = common.cann_version_core(version)
-    base_core = common.cann_version_core(base_ver)
-    if cand_core != base_core:
-        return cand_core > base_core
-
-    cand_is_prerelease = "-" in version
-    base_is_prerelease = "-" in base_ver
-    if cand_is_prerelease != base_is_prerelease:
-        return not cand_is_prerelease
-
-    if base_build:
-        if not build:
-            # Formal release of the same major.minor.patch (e.g. 9.3.0) is >= nightly (9.3.0_20261203...).
-            return True
-        return build >= base_build
-    return True
+    return _cann_sort_key(version, build) >= _cann_sort_key(base_ver, base_build)
 
 
 def extract_added_from_images(patch: str) -> list[str]:
@@ -284,13 +308,45 @@ def expected_wheel_specs(manifest: dict, cann_suffix: str) -> dict[str, tuple[st
     return specs
 
 
-def _is_compatible_platform(plat_tag: str, max_glibc_minor: int) -> bool:
-    for tag in plat_tag.split("."):
-        if tag in ("any", "linux_aarch64", "manylinux2014_aarch64"):
-            return True
-        match = MANYLINUX_AARCH64_RE.match(tag)
-        if match and int(match.group(1)) <= max_glibc_minor:
-            return True
+def _is_compatible_aarch64_platform(plat: str, max_glibc_minor: int) -> bool:
+    if plat in ("linux_aarch64", "manylinux2014_aarch64"):
+        return True
+    match = MANYLINUX_AARCH64_RE.match(plat)
+    return bool(match and int(match.group(1)) <= max_glibc_minor)
+
+
+def _is_compatible_py_none(py: str, *, py_major: int, py_minor: int) -> bool:
+    if py in (f"py{py_major}", f"cp{py_major}{py_minor}"):
+        return True
+    match = re.fullmatch(rf"py{py_major}(\d+)", py)
+    return bool(match and int(match.group(1)) <= py_minor)
+
+
+def _is_compatible_tag_tuple(
+    py: str,
+    abi: str,
+    plat: str,
+    *,
+    py_major: int,
+    py_minor: int,
+    max_glibc_minor: int,
+) -> bool:
+    cp_exact = f"cp{py_major}{py_minor}"
+
+    if plat == "any":
+        return abi == "none" and _is_compatible_py_none(py, py_major=py_major, py_minor=py_minor)
+
+    if not _is_compatible_aarch64_platform(plat, max_glibc_minor):
+        return False
+
+    if abi == cp_exact:
+        return py == cp_exact
+    if abi == "abi3":
+        # Stable ABI (PEP 384) was introduced in Python 3.2.
+        match = re.fullmatch(rf"cp{py_major}(\d+)", py)
+        return bool(match and 2 <= int(match.group(1)) <= py_minor)
+    if abi == "none":
+        return _is_compatible_py_none(py, py_major=py_major, py_minor=py_minor)
     return False
 
 
@@ -302,7 +358,7 @@ def is_compatible_wheel(
     python_version: str = "3.12",
     max_glibc: str = "2.35",
 ) -> bool:
-    """Return True if ``filename`` matches ``(dist_name, version)`` and A5 aarch64 Python/ABI/platform tags."""
+    """Return True if ``filename`` matches ``(dist_name, version)`` and a valid A5 aarch64 PEP 427 tag tuple."""
     if not filename.endswith(".whl"):
         return False
     parts = filename[:-4].split("-")
@@ -314,17 +370,21 @@ def is_compatible_wheel(
     if whl_dist != dist_name or whl_ver != version:
         return False
 
-    py_nodot = python_version.replace(".", "")
-    py_tags = set(py_tag.split("."))
-    if not (py_tags & {f"cp{py_nodot}", f"py{py_nodot}", "py3"}):
-        return False
-
-    abi_tags = set(abi_tag.split("."))
-    if not (abi_tags & {f"cp{py_nodot}", "abi3", "none"}):
-        return False
-
+    py_major, py_minor = (int(x) for x in python_version.split(".")[:2])
     max_glibc_minor = int(max_glibc.split(".")[1])
-    return _is_compatible_platform(plat_tag, max_glibc_minor)
+    for py in py_tag.split("."):
+        for abi in abi_tag.split("."):
+            for plat in plat_tag.split("."):
+                if _is_compatible_tag_tuple(
+                    py,
+                    abi,
+                    plat,
+                    py_major=py_major,
+                    py_minor=py_minor,
+                    max_glibc_minor=max_glibc_minor,
+                ):
+                    return True
+    return False
 
 
 def parse_simple_index_wheels(html_text: str) -> list[str]:
@@ -452,10 +512,10 @@ def list_candidate_prs(
     now: datetime | None = None,
     graphql_fn=_github_graphql,
     rest_fn=_github_rest_json,
-) -> tuple[list[dict], bool]:
+) -> tuple[list[dict], bool, list[str]]:
     """Find recently updated ready open PRs from trusted contributors touching A5 Dockerfiles.
 
-    Returns ``(candidates, truncated)``, where ``truncated`` is True if ``max_pages``
+    Returns ``(candidates, truncated, warnings)``, where ``truncated`` is True if ``max_pages``
     was reached before passing the ``lookback_days`` cutoff.
     """
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=lookback_days)
@@ -464,6 +524,7 @@ def list_candidate_prs(
     reached_cutoff = False
     has_next = False
 
+    warnings: list[str] = []
     for _ in range(max_pages):
         data = graphql_fn(GRAPHQL_OPEN_PRS, {"owner": owner, "name": repo, "cursor": cursor}, token)
         pr_conn = data["repository"]["pullRequests"]
@@ -483,8 +544,12 @@ def list_candidate_prs(
             paths = {f["path"] for f in (files_conn.get("nodes") or [])}
             touches_a5 = bool(paths & WATCHED_DOCKERFILES)
             if not touches_a5 and (files_conn.get("pageInfo") or {}).get("hasNextPage"):
-                # Rare >100-file PR: fetch once via REST and cache on the PR dict.
-                rest_files = list_pr_files(owner, repo, pr["number"], token, rest_fn=rest_fn)
+                # Rare >100-file PR: fetch once via REST and cache on the PR dict; isolate per-PR errors.
+                try:
+                    rest_files = list_pr_files(owner, repo, pr["number"], token, rest_fn=rest_fn)
+                except WatcherError as exc:
+                    warnings.append(f"PR #{pr['number']}: {exc}")
+                    continue
                 pr["_rest_files"] = rest_files
                 touches_a5 = any(entry.get("filename") in WATCHED_DOCKERFILES for entry in rest_files)
             if touches_a5:
@@ -496,17 +561,32 @@ def list_candidate_prs(
         cursor = page_info.get("endCursor")
 
     truncated = has_next and not reached_cutoff
-    return candidates, truncated
+    return candidates, truncated, warnings
 
 
 def dockerfile_uses_deep_build(content: str) -> bool:
-    """Return True if a Dockerfile actively installs deep-build wheels (ignoring comments)."""
-    for line in content.splitlines():
-        stripped = line.strip()
+    """Return True if a Dockerfile installs a pinned deep-build wheel inside a ``pip install`` command."""
+    # Collapse Dockerfile backslash continuations while dropping full-line comments.
+    logical_lines: list[str] = []
+    buf = ""
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if any(marker in stripped for marker in DEEP_BUILD_DOCKERFILE_MARKERS):
-            return True
+        code = stripped.split(" #", 1)[0].rstrip()
+        if code.endswith("\\"):
+            buf = f"{buf} {code[:-1].rstrip()}" if buf else code[:-1].rstrip()
+        else:
+            logical_lines.append(f"{buf} {code}".strip() if buf else code)
+            buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    for line in logical_lines:
+        for segment in re.split(r"&&|\|\||[;|]", line):
+            seg = segment.strip()
+            if PIP_INSTALL_CMD_RE.match(seg) and DEEP_BUILD_INSTALL_RE.search(seg):
+                return True
     return False
 
 
@@ -517,14 +597,21 @@ def fetch_pr_file_content(
     filename: str,
     token: str,
     *,
+    blob_sha: str | None = None,
     rest_fn=_github_rest_json,
 ) -> str:
-    """Fetch a file's text content at ``refs/pull/<pr_number>/head``."""
-    quoted_path = urllib.parse.quote(filename, safe="/")
-    ref = urllib.parse.quote(f"refs/pull/{pr_number}/head", safe="")
-    status, payload = rest_fn(f"repos/{owner}/{repo}/contents/{quoted_path}?ref={ref}", token)
+    """Fetch a Dockerfile's text content, preferring the immutable Git blob SHA from the PR diff."""
+    if blob_sha:
+        status, payload = rest_fn(f"repos/{owner}/{repo}/git/blobs/{urllib.parse.quote(blob_sha, safe='')}", token)
+    else:
+        quoted_path = urllib.parse.quote(filename, safe="/")
+        ref = urllib.parse.quote(f"refs/pull/{pr_number}/head", safe="")
+        status, payload = rest_fn(f"repos/{owner}/{repo}/contents/{quoted_path}?ref={ref}", token)
     if status != 200 or not isinstance(payload, dict) or "content" not in payload:
         raise WatcherError(f"Failed to fetch {filename} for PR #{pr_number}: HTTP {status}")
+    size = payload.get("size")
+    if isinstance(size, int) and size > MAX_DOCKERFILE_BYTES:
+        raise WatcherError(f"Refusing to decode oversized {filename} ({size} bytes) for PR #{pr_number}")
     encoding = payload.get("encoding")
     if encoding != "base64":
         raise WatcherError(f"Unexpected encoding {encoding!r} for {filename} in PR #{pr_number}")
@@ -548,7 +635,9 @@ def extract_pr_cann_targets(
     if files is None:
         files = list_pr_files(owner, repo, pr_number, token, rest_fn=rest_fn)
     get_content = file_content_fn or (
-        lambda fname: fetch_pr_file_content(owner, repo, pr_number, fname, token, rest_fn=rest_fn)
+        lambda fname, blob_sha=None: fetch_pr_file_content(
+            owner, repo, pr_number, fname, token, blob_sha=blob_sha, rest_fn=rest_fn
+        )
     )
 
     found: dict[str, dict] = {}
@@ -575,7 +664,11 @@ def extract_pr_cann_targets(
             file_targets[hk_image] = baseline
         if not file_targets:
             continue
-        content = get_content(filename)
+        try:
+            content = get_content(filename, entry.get("sha")) if file_content_fn is None else get_content(filename)
+        except WatcherError as exc:
+            warnings.append(str(exc))
+            continue
         if not dockerfile_uses_deep_build(content):
             print(f"[watch] PR #{pr_number} ({filename}): does not install deep-build wheels -> skip")
             continue
@@ -634,25 +727,32 @@ def classify_existing_ci_runs(
         if run.get("status") in ACTIVE_RUN_STATUSES:
             return "already-running", run
 
+    # Bounded mirror-propagation cooldown across SHAs: if a publishing build just
+    # succeeded (even on the previous main commit), wait before dispatching again.
+    for run in matching:
+        if run.get("conclusion") != "success":
+            continue
+        updated = run.get("updated_at") or run.get("created_at")
+        in_cooldown = bool(updated and _parse_iso_utc(updated) >= cooldown_cutoff)
+        if not in_cooldown:
+            continue
+        pub_conclusion = None
+        if publish_job_conclusion_fn is not None and run.get("id") is not None:
+            pub_conclusion = publish_job_conclusion_fn(run["id"])
+        if pub_conclusion == "skipped":
+            # Manual dry build (`publish_obs=false`) — safe to dispatch a publishing build.
+            continue
+        if pub_conclusion == "success":
+            return "published-awaiting-mirror", run
+        # Jobs API failed or unavailable: fail safe across SHAs during cooldown.
+        return "recent-success-cooldown", run
+
     if current_head_sha:
         for run in matching:
             if run.get("head_sha") != current_head_sha:
                 continue
-            conclusion = run.get("conclusion")
-            if conclusion in FAILED_RUN_CONCLUSIONS:
+            if run.get("conclusion") in FAILED_RUN_CONCLUSIONS:
                 return "failed-at-current-sha", run
-            if conclusion == "success":
-                pub_conclusion = None
-                if publish_job_conclusion_fn is not None and run.get("id") is not None:
-                    pub_conclusion = publish_job_conclusion_fn(run["id"])
-                if pub_conclusion == "success":
-                    return "published-awaiting-mirror", run
-                if pub_conclusion == "skipped":
-                    # Manual dry build (`publish_obs=false`) — safe to dispatch a publishing build.
-                    continue
-                updated = run.get("updated_at") or run.get("created_at")
-                if updated and _parse_iso_utc(updated) >= cooldown_cutoff:
-                    return "recent-success-cooldown", run
     return None, None
 
 
@@ -792,13 +892,16 @@ def run_watch(
     manifest = manifest or common.load_manifest()
     warnings: list[str] = []
 
-    candidate_prs, truncated = list_candidate_prs(
+    candidate_prs, truncated, scan_warnings = list_candidate_prs(
         owner=upstream_owner,
         repo=upstream_repo,
         token=token,
         max_pages=max_pages,
         lookback_days=lookback_days,
     )
+    for msg in scan_warnings:
+        print(f"[watch] WARNING: {msg}")
+        warnings.append(msg)
     if truncated:
         msg = f"PR scan hit --max-pages={max_pages} before reaching --lookback-days={lookback_days}; older PRs may be missed"
         print(f"[watch] WARNING: {msg}")
@@ -808,13 +911,19 @@ def run_watch(
     # Map hk_swr_image -> {"baseline": dict, "prs": list[dict]}
     targets: dict[str, dict] = {}
     for pr in candidate_prs:
-        pr_targets, pr_warnings = extract_pr_cann_targets(
-            upstream_owner,
-            upstream_repo,
-            pr,
-            token,
-            manifest=manifest,
-        )
+        try:
+            pr_targets, pr_warnings = extract_pr_cann_targets(
+                upstream_owner,
+                upstream_repo,
+                pr,
+                token,
+                manifest=manifest,
+            )
+        except WatcherError as exc:
+            msg = f"PR #{pr['number']}: {exc}"
+            print(f"[watch] WARNING: {msg}")
+            warnings.append(msg)
+            continue
         for msg in pr_warnings:
             print(f"[watch] WARNING: {msg}")
             warnings.append(msg)

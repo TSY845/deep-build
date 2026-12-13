@@ -106,19 +106,28 @@ def test_normalize_cann_build_image_rejects_untrusted_or_incompatible(raw_ref: s
 
 
 @pytest.mark.parametrize(
-    ("version", "build", "expected"),
+    ("base_ver", "base_build", "version", "build", "expected"),
     [
-        ("9.3.0", "20261210144800", True),
-        ("9.3.0", "20261203200000", True),
-        ("9.3.0", "", True),  # formal 9.3.0 >= 9.3.0 nightly
-        ("9.4.0", "20260101000000", True),
-        ("9.3.0", "20261113161300", False),  # downgrade below manifest
-        ("9.3.0-beta.2", "", False),  # prerelease < 9.3.0
-        ("9.2.1", "20261215000000", False),
+        # Nightly baseline: newer nightly, same nightly, formal release, newer major/minor -> True.
+        ("9.3.0", "20261203200000", "9.3.0", "20261210144800", True),
+        ("9.3.0", "20261203200000", "9.3.0", "20261203200000", True),
+        ("9.3.0", "20261203200000", "9.3.0", "", True),
+        ("9.3.0", "20261203200000", "9.4.0", "20260101000000", True),
+        ("9.3.0", "20261203200000", "9.3.0", "20261113161300", False),
+        ("9.3.0", "20261203200000", "9.3.0-beta.2", "", False),
+        ("9.3.0", "20261203200000", "9.2.1", "20261215000000", False),
+        # Formal baseline must reject same-version nightly.
+        ("9.3.0", "", "9.3.0", "20261210144800", False),
+        ("9.3.0", "", "9.3.0", "", True),
+        # Prerelease ordering: beta.2 > beta.1; rc.1 > beta.9 even with older build timestamp.
+        ("9.3.0-beta.2", "", "9.3.0-beta.1", "", False),
+        ("9.3.0-beta.9", "20261203200000", "9.3.0-rc.1", "20261202112233", True),
     ],
 )
-def test_is_cann_at_least_baseline(version: str, build: str, expected: bool) -> None:
-    manifest = common.load_manifest()
+def test_is_cann_at_least_baseline(
+    base_ver: str, base_build: str, version: str, build: str, expected: bool
+) -> None:
+    manifest = {"target": {"cann": base_ver, "cann_build": base_build}}
     assert watcher.is_cann_at_least_baseline(version, build, manifest) is expected
 
 
@@ -139,22 +148,28 @@ def test_is_compatible_wheel_validates_python_abi_and_platform() -> None:
         dist_name="tile_kernels",
         version=ver,
     )
-    # Reject wrong Python, wrong arch, or glibc > 2.35.
-    assert not watcher.is_compatible_wheel(
+    # Valid py311-none-any and cp311-abi3 wheels run on cp312.
+    assert watcher.is_compatible_wheel(
+        f"tile_kernels-{ver}-py311-none-any.whl",
+        dist_name="tile_kernels",
+        version=ver,
+    )
+    assert watcher.is_compatible_wheel(
+        f"deep_gemm_ascend-{ver}-cp311-abi3-manylinux_2_35_aarch64.whl",
+        dist_name="deep_gemm_ascend",
+        version=ver,
+    )
+    # Reject invalid tag tuple combinations (cp312-cp312-any, py3-cp312-..., cp31-abi3), wrong arch, or glibc > 2.35.
+    for bad in (
+        f"deep_gemm_ascend-{ver}-cp312-cp312-any.whl",
+        f"deep_gemm_ascend-{ver}-py3-cp312-manylinux_2_35_aarch64.whl",
+        f"deep_gemm_ascend-{ver}-cp31-abi3-manylinux_2_35_aarch64.whl",
+        f"deep_gemm_ascend-{ver}-cp313-abi3-manylinux_2_35_aarch64.whl",
         f"deep_gemm_ascend-{ver}-cp311-cp311-manylinux_2_35_x86_64.whl",
-        dist_name="deep_gemm_ascend",
-        version=ver,
-    )
-    assert not watcher.is_compatible_wheel(
         f"deep_gemm_ascend-{ver}-cp312-cp312-manylinux_2_35_x86_64.whl",
-        dist_name="deep_gemm_ascend",
-        version=ver,
-    )
-    assert not watcher.is_compatible_wheel(
         f"deep_gemm_ascend-{ver}-cp312-cp312-manylinux_2_39_aarch64.whl",
-        dist_name="deep_gemm_ascend",
-        version=ver,
-    )
+    ):
+        assert not watcher.is_compatible_wheel(bad, dist_name="deep_gemm_ascend", version=ver), bad
 
 
 def test_parse_simple_index_wheels_decodes_plus() -> None:
@@ -310,7 +325,7 @@ def test_list_candidate_prs_filters_draft_branch_trust_and_multipage_rest() -> N
         assert path.endswith("&page=2")
         return 200, [{"filename": "Dockerfile.a5.openEuler", "patch": f"+FROM {MAINLAND}:9.3.0_20261210144800-950-openeuler24.03-py3.12"}]
 
-    prs, truncated = watcher.list_candidate_prs(
+    prs, truncated, scan_warnings = watcher.list_candidate_prs(
         owner="vllm-project",
         repo="vllm-ascend",
         token="tok",
@@ -320,6 +335,7 @@ def test_list_candidate_prs_filters_draft_branch_trust_and_multipage_rest() -> N
         rest_fn=fake_rest,
     )
     assert truncated is False
+    assert scan_warnings == []
     assert [p["number"] for p in prs] == [101, 104]
     assert len(rest_calls) == 2
 
@@ -339,15 +355,50 @@ def test_list_candidate_prs_filters_draft_branch_trust_and_multipage_rest() -> N
 
 def test_dockerfile_uses_deep_build_and_skips_non_deep_build_pr() -> None:
     assert watcher.dockerfile_uses_deep_build('RUN pip install "deep-gemm-ascend===0.1.6"\n') is True
-    assert watcher.dockerfile_uses_deep_build('RUN pip install "deep-jit-cache-a5===26.12.0"\n') is True
-    assert watcher.dockerfile_uses_deep_build("# TODO: maybe add deep-jit-cache-a5 later\nFROM cann:9.3.0\n") is False
+    assert watcher.dockerfile_uses_deep_build(
+        'RUN source set_env.sh && \\\n  python3 -m pip install \\\n    "deep-jit-cache-a5===26.12.0"\n'
+    ) is True
+    assert watcher.dockerfile_uses_deep_build("# TODO: maybe add deep-jit-cache-a5===1\nRUN pip install vllm\n") is False
+    assert watcher.dockerfile_uses_deep_build('RUN echo "deep-gemm-ascend==0.1.6"\n') is False
+    assert watcher.dockerfile_uses_deep_build('RUN pip install vllm\nRUN echo "deep-gemm-ascend==1"\n') is False
+    assert watcher.dockerfile_uses_deep_build('RUN pip install vllm && echo "deep-gemm-ascend==1"\n') is False
+    assert watcher.dockerfile_uses_deep_build('RUN echo "pip install deep-gemm-ascend==1"\n') is False
+    assert watcher.dockerfile_uses_deep_build('RUN pip install vllm | grep "deep-gemm-ascend==1"\n') is False
+    assert watcher.dockerfile_uses_deep_build('RUN pip install "other-deep-gemm-ascend==1"\n') is False
+    assert watcher.dockerfile_uses_deep_build('RUN pip install vllm # old deep-jit-cache-a5===1\n') is False
     assert watcher.dockerfile_uses_deep_build("FROM cann:9.3.0\nRUN pip install tilelang\n") is False
+
+
+def test_http_request_wraps_incomplete_read_and_error_body_timeout(monkeypatch) -> None:
+    import http.client
+    import urllib.error
+    from unittest.mock import MagicMock
+
+    def raise_incomplete(*args, **kwargs):
+        ctx = MagicMock()
+        ctx.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"", 10)
+        return ctx
+
+    monkeypatch.setattr(watcher.urllib.request, "urlopen", raise_incomplete)
+    with pytest.raises(watcher.WatcherError):
+        watcher._http_request("https://example.com/")
+
+    def raise_http_error_read_timeout(*args, **kwargs):
+        fp = MagicMock()
+        fp.read.side_effect = TimeoutError("timed out")
+        raise urllib.error.HTTPError("https://example.com/", 503, "unavailable", {}, fp)
+
+    monkeypatch.setattr(watcher.urllib.request, "urlopen", raise_http_error_read_timeout)
+    status, body = watcher._http_request("https://example.com/")
+    assert status == 503
+    assert body == b""
 
     pr = {
         "number": 25550,
         "_rest_files": [
             {
                 "filename": "Dockerfile.a5",
+                "sha": "blob123",
                 "patch": f"+FROM {MAINLAND}:{SAMPLE_TAG}",
             },
         ],
@@ -362,6 +413,39 @@ def test_dockerfile_uses_deep_build_and_skips_non_deep_build_pr() -> None:
     )
     assert found == {}
     assert warnings == []
+
+    # File fetch error (e.g. 404 or >256KB) is isolated as a warning, not a crash.
+    found, warnings = watcher.extract_pr_cann_targets(
+        "vllm-project",
+        "vllm-ascend",
+        pr,
+        "tok",
+        manifest=common.load_manifest(),
+        file_content_fn=lambda fname: (_ for _ in ()).throw(watcher.WatcherError("HTTP 404")),
+    )
+    assert found == {}
+    assert warnings == ["HTTP 404"]
+
+
+def test_fetch_pr_file_content_prefers_blob_sha_and_enforces_size_limit() -> None:
+    import base64
+
+    encoded = base64.b64encode(b'RUN pip install "deep-jit-cache-a5===26.12.0"\n').decode("ascii")
+    seen: list[str] = []
+
+    def fake_rest(path, token, *, method="GET", json_body=None):
+        seen.append(path)
+        return 200, {"encoding": "base64", "size": 45, "content": encoded}
+
+    text = watcher.fetch_pr_file_content("o", "r", 12, "Dockerfile.a5", "tok", blob_sha="abc999", rest_fn=fake_rest)
+    assert "deep-jit-cache-a5" in text
+    assert seen == ["repos/o/r/git/blobs/abc999"]
+
+    def fake_oversized(path, token, *, method="GET", json_body=None):
+        return 200, {"encoding": "base64", "size": watcher.MAX_DOCKERFILE_BYTES + 1, "content": encoded}
+
+    with pytest.raises(watcher.WatcherError, match="oversized"):
+        watcher.fetch_pr_file_content("o", "r", 12, "Dockerfile.a5", "tok", blob_sha="abc999", rest_fn=fake_oversized)
 
 
 def test_extract_pr_cann_targets_warns_on_downgrade_and_missing_patch() -> None:
@@ -444,10 +528,20 @@ def test_classify_existing_ci_runs_digest_and_publish_job_awareness() -> None:
     )
     assert reason is None
 
-    # Successful run whose publish job succeeded -> published-awaiting-mirror (no repeat rebuild).
-    old_done = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Cancelled run on current SHA does NOT block retry.
     reason, _ = watcher.classify_existing_ci_runs(
-        [{"id": 4, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "success", "head_sha": "bbb", "updated_at": old_done}],
+        [{"id": 30, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "cancelled", "head_sha": "bbb"}],
+        build_image=SAMPLE_HK_IMAGE,
+        target_ref="main",
+        current_head_sha="bbb",
+        now=now,
+    )
+    assert reason is None
+
+    # Recent successful publish on PREVIOUS SHA still honors mirror cooldown.
+    recent_done = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reason, _ = watcher.classify_existing_ci_runs(
+        [{"id": 4, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "success", "head_sha": "aaa", "updated_at": recent_done}],
         build_image=SAMPLE_HK_IMAGE,
         target_ref="main",
         current_head_sha="bbb",
@@ -456,9 +550,32 @@ def test_classify_existing_ci_runs_digest_and_publish_job_awareness() -> None:
     )
     assert reason == "published-awaiting-mirror"
 
-    # Successful manual dry run (publish job skipped) -> safe to dispatch publishing run!
+    # Recent successful run on PREVIOUS SHA when jobs API fails -> fail safe to cooldown.
     reason, _ = watcher.classify_existing_ci_runs(
-        [{"id": 5, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "success", "head_sha": "bbb", "updated_at": old_done}],
+        [{"id": 40, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "success", "head_sha": "aaa", "updated_at": recent_done}],
+        build_image=SAMPLE_HK_IMAGE,
+        target_ref="main",
+        current_head_sha="bbb",
+        now=now,
+        publish_job_conclusion_fn=lambda run_id: None,
+    )
+    assert reason == "recent-success-cooldown"
+
+    # Once cooldown expires (e.g. 3h old partial publish), allow re-dispatch for remaining missing packages.
+    old_done = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reason, _ = watcher.classify_existing_ci_runs(
+        [{"id": 41, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "success", "head_sha": "bbb", "updated_at": old_done}],
+        build_image=SAMPLE_HK_IMAGE,
+        target_ref="main",
+        current_head_sha="bbb",
+        now=now,
+        publish_job_conclusion_fn=lambda run_id: "success",
+    )
+    assert reason is None
+
+    # Recent manual dry run (publish job skipped) -> safe to dispatch publishing run immediately.
+    reason, _ = watcher.classify_existing_ci_runs(
+        [{"id": 5, "head_branch": "main", "display_title": title_with_digest, "status": "completed", "conclusion": "success", "head_sha": "bbb", "updated_at": recent_done}],
         build_image=SAMPLE_HK_IMAGE,
         target_ref="main",
         current_head_sha="bbb",
@@ -482,7 +599,7 @@ def test_run_watch_end_to_end_dispatch_partial_and_limit_exhaustion(monkeypatch)
     tag_c = "9.3.0_20261212144800-950-ubuntu22.04-py3.12"
     tag_d = "9.3.0_20261213144800-950-ubuntu22.04-py3.12"
 
-    monkeypatch.setattr(watcher, "list_candidate_prs", lambda **kw: (prs, False))
+    monkeypatch.setattr(watcher, "list_candidate_prs", lambda **kw: (prs, False, []))
     pr_map = {
         201: ({f"{HK}:{tag_a}": {"tag": tag_a, "suffix": "cann9.3.0.20261210144800"}}, []),
         202: ({f"{HK}:{tag_b}": {"tag": tag_b, "suffix": "cann9.3.0.20261211144800"}}, []),

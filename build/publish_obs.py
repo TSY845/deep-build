@@ -74,7 +74,8 @@ def remote_size(head) -> int | None:
 def remote_sha256(head) -> str | None:
     """sha256 stored in the object's user metadata, if the upload recorded one."""
     headers = _head_headers(head)
-    for name in ("x-obs-meta-sha256", "x-amz-meta-sha256"):
+    # esdk-obs-python strips the x-obs-meta- prefix and exposes user metadata directly as "sha256".
+    for name in ("x-obs-meta-sha256", "x-amz-meta-sha256", "sha256"):
         if name in headers:
             return headers[name].strip().lower()
     return None
@@ -127,6 +128,25 @@ def collect_wheels(dist: Path) -> list[tuple[Path, str, str]]:
     return items
 
 
+def object_exists(client, bucket: str, key: str):
+    """Return ``(True, head)`` if the object exists, ``(False, None)`` only on HTTP 404.
+
+    Any other status (403, 500, 503) or transport exception raises ``SystemExit`` so
+    an unreadable object is never mistaken for absent and silently overwritten.
+    """
+    try:
+        head = client.headObject(bucket, key)
+    except Exception as exc:
+        raise SystemExit(f"HEAD failed for {key}: {exc}") from exc
+    status = getattr(head, "status", None)
+    if status == 404:
+        return False, None
+    if isinstance(status, int) and 200 <= status < 300:
+        return True, head
+    msg = getattr(head, "errorMessage", "") or ""
+    raise SystemExit(f"HEAD failed for {key}: HTTP {status} {msg}".strip())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=Path("dist/release"))
@@ -161,11 +181,7 @@ def main() -> int:
         for wheel, project, digest in items:
             key = object_key(args.prefix, project, wheel.name)
             size = wheel.stat().st_size
-            try:
-                head = client.headObject(args.bucket, key)
-                exists = head.status < 300
-            except Exception:
-                exists = False
+            exists, head = object_exists(client, args.bucket, key)
             if exists and existing_object_action(head, size, digest, args.overwrite, key) == "skip":
                 print(f"skip (exists, identical sha256): {key}")
                 skipped += 1

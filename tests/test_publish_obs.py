@@ -3,6 +3,7 @@
 
 import hashlib
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,11 @@ def test_remote_size_and_sha256_come_from_raw_headers() -> None:
     assert publish_obs.remote_sha256(head) == "abcdef"
 
 
+    # esdk-obs-python strips the x-obs-meta- prefix and exposes user metadata directly as "sha256".
+    stripped = types.SimpleNamespace(header=[("content-length", "99"), ("sha256", "DEADBEEF")])
+    assert publish_obs.remote_sha256(stripped) == "deadbeef"
+
+
 def test_remote_size_ignores_missing_or_bad_length() -> None:
     assert publish_obs.remote_size(_fake_head()) is None
     assert publish_obs.remote_size(_fake_head(("content-length", "not-a-number"))) is None
@@ -246,3 +252,28 @@ def test_put_file_failure_raises(monkeypatch, tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="Upload failed"):
         publish_obs.main()
+
+
+def test_object_exists_only_treats_404_as_absent() -> None:
+    class FakeClient:
+        def __init__(self, status=None, exc=None):
+            self.status = status
+            self.exc = exc
+
+        def headObject(self, bucket, key):
+            if self.exc is not None:
+                raise self.exc
+            return types.SimpleNamespace(status=self.status, errorMessage="err")
+
+    exists, head = publish_obs.object_exists(FakeClient(status=200), "b", "k")
+    assert exists is True and head is not None
+
+    exists, head = publish_obs.object_exists(FakeClient(status=404), "b", "k")
+    assert exists is False and head is None
+
+    for bad_status in (403, 500, 503):
+        with pytest.raises(SystemExit, match=f"HTTP {bad_status}"):
+            publish_obs.object_exists(FakeClient(status=bad_status), "b", "k")
+
+    with pytest.raises(SystemExit, match="HEAD failed"):
+        publish_obs.object_exists(FakeClient(exc=TimeoutError("timed out")), "b", "k")
