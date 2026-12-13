@@ -215,13 +215,25 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     import sys
 
     sys.path.insert(0, str(REPO_ROOT / "build"))
+    import precompile_deepep as pe
     import precompile_deepgemm as pg
 
     assert 1 in pg.LMHEAD_ROWS and 128 in pg.LMHEAD_ROWS and 512 in pg.LMHEAD_ROWS and 1024 in pg.LMHEAD_ROWS
     assert 5120 in pg.LMHEAD_ROWS and 16384 in pg.LMHEAD_ROWS
     assert 5120 in pg.GATE_ROWS and 12672 in pg.GATE_ROWS and 16384 in pg.GATE_ROWS
     assert pg.PREFILL_ROW_STEP == 16
+    assert pg.PREFILL_ROWS[0] == 1040 and pg.PREFILL_ROWS[-1] == 16384 and len(pg.PREFILL_ROWS) == 960
+    qkv_prefill_rows = [
+        rows
+        for start in range(1024 + pg.PREFILL_ROW_STEP, pg.PREFILL_QKV_MAX_ROWS + 1, 512)
+        for rows in range(start, min(start + 512 - pg.PREFILL_ROW_STEP, pg.PREFILL_QKV_MAX_ROWS) + 1, pg.PREFILL_ROW_STEP)
+    ]
+    assert tuple(qkv_prefill_rows) == pg.PREFILL_ROWS
     assert 5120 in pg.MOE_RANK_MAX_TOKENS[8] and 16384 in pg.MOE_RANK_MAX_TOKENS[8]
+    for ep, caps in pg.MOE_RANK_MAX_TOKENS.items():
+        assert 384 in caps, f"Missing Decode mnbt=384 for MegaMoE EP{ep}"
+    for dp, caps in pe.ENGRAM_DP_MAX_TOKENS.items():
+        assert 384 in caps, f"Missing Decode mnbt=384 for DeepEP DP{dp}"
     src = (REPO_ROOT / "build" / "precompile_deepgemm.py").read_text(encoding="utf-8")
     assert "PR24599:TransformSF" in src
     assert "transform_sf_into_required_layout" in src

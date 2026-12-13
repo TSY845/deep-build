@@ -16,11 +16,11 @@ ENGRAM_NUM_EMBEDDINGS = (384006168, 384016682)
 ENGRAM_HEAD_DIM = 256
 ENGRAM_ENTRIES_PER_TOKEN = 24  # (engram_max_ngram_size - 1) * engram_n_heads = 3 * 8
 ENGRAM_DP_MAX_TOKENS = {
-    # Decode EDP row-sharding only (Prefill is EP8 which head-shards without DeepEP)
-    16: (256, 512, 1024, 2048),
-    32: (256, 512, 1024, 2048),
-    64: (256, 512, 1024, 2048),
-    128: (256, 512, 1024, 2048),
+    # Decode EDP row-sharding only (Prefill is EP8 which head-shards without DeepEP); incl. 384 for DSpark k=5
+    16: (256, 384, 512, 1024, 2048),
+    32: (256, 384, 512, 1024, 2048),
+    64: (256, 384, 512, 1024, 2048),
+    128: (256, 384, 512, 1024, 2048),
 }
 SCALEUP_RANKS = (8, 16, 32, 64, 128)
 

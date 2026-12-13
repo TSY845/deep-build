@@ -47,17 +47,18 @@ WO_MAX_ROWS = 1024
 PREFILL_ROW_STEP = 16
 PREFILL_ROWS = tuple(range(1024 + PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS + 1, PREFILL_ROW_STEP))
 
-# Full dense sweep of 1..1024 + prefill step-16 sweep (matches full 1..16384 heuristic template set)
+# Full dense sweep of 1..1024 + discrete MegaMHC prefill buckets (covers all 75 unique templates)
 MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
+# Full dense sweep of 1..1024 + step-16 prefill sweep (matches full 1..16384 heuristic template set)
 GATE_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
 LMHEAD_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
 MOE_RANK_MAX_TOKENS = {
-    # Prefill (EP8, up to 16384 incl. 5120 PD profile) + Decode (EP8/16/32/64/128, up to 2048)
-    8: (256, 512, 1024, 2048, 4096, 5120, 8192, 16384),
-    16: (256, 512, 1024, 2048),
-    32: (256, 512, 1024, 2048),
-    64: (256, 512, 1024, 2048),
-    128: (256, 512, 1024, 2048),
+    # Prefill (EP8, up to 16384 incl. 5120 PD profile) + Decode (EP8/16/32/64/128, incl. 384 DSpark k=5)
+    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 16384),
+    16: (256, 384, 512, 1024, 2048),
+    32: (256, 384, 512, 1024, 2048),
+    64: (256, 384, 512, 1024, 2048),
+    128: (256, 384, 512, 1024, 2048),
 }
 
 
