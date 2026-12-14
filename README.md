@@ -1,6 +1,13 @@
-# Deep Build
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img alt="deep-build" src="assets/logo-light.png" width="420">
+  </picture>
+</p>
 
-Pure-CPU build pipeline for DeepSeek deep-series operator wheels and precompiled JIT caches on Ascend 950 (A5), keeping [vllm-project/vllm-ascend](https://github.com/vllm-project/vllm-ascend) free of third-party operator sources and build logic.
+<p align="center">
+  Pure-CPU build pipeline for DeepSeek deep-series operator wheels and precompiled JIT caches on Ascend 950 (A5), keeping <a href="https://github.com/vllm-project/vllm-ascend">vllm-project/vllm-ascend</a> free of third-party operator sources and build logic.
+</p>
 
 ## Packages
 
