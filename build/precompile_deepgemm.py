@@ -2,13 +2,13 @@
 """Pure-CPU offline precompilation of DeepGEMM Ascend kernels for DSV4.1 A5 (EP8/16/32/64/128, Prefill & Decode).
 
 Covers shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
-  - PR #24599: FlashMLA input projections (C2 1..16384, QKV 1..1024 + 1040..16384 step 16, TransformSF,
+  - PR #24599: FlashMLA input projections (C2 & QKV 1..1024 + 1040..32768 step 16, TransformSF,
                WoA/WoB 16..256 single-tile + >256 multi-tile up to 1024+)
-  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + 1040..16384 step 16)
+  - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + 1040..32768 step 16)
   - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
-  - PR #24148: BF16 MegaGate (1..1024 + 1040..16384 step 16, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
-               (Target 384e/top6 + DSpark 128e/top3 standalone & shared_base, EP8/16/32/64/128,
-                max_tokens 256..16384, low_latency True/False)
+  - PR #24148: BF16 MegaGate (1..1024 + 1040..32768 step 16, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
+               (Target 384e/top6 + EP8 EPLB 416e/top6 + DSpark 128e/top3 standalone & shared_base,
+                EP8/16/32/64/128, max_tokens 256..32768, low_latency True/False)
   - PR #24482: C1/C2 Paged MQA & Paged Sparse MQA (page=64/128, page_stride=67584/36864/18432/compact,
                blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
 """
@@ -31,12 +31,12 @@ HC_ROUTES = 4
 HC_ITERS = 20
 MOE_INTERMEDIATE = 2304
 TARGET_MOE = (384, 6, 1)
+EPLB_TARGET_MOE = (416, 6, 1)  # 384 + 32 redundant experts (EP8 Prefill EPLB)
 DSPARK_MOE = (128, 3, 1)
 INDEX_HEADS = 32
 INDEX_HEAD_DIM = 128
 
-C2_MAX_ROWS = 16384
-PREFILL_QKV_MAX_ROWS = 16384
+PREFILL_MAX_ROWS = 32768
 Q_A_WIDTH = 1280
 SWA_KV_WIDTH = 512
 MX_GROUP_SIZE = 32
@@ -45,16 +45,17 @@ WO_SINGLE_TILE_MAX_ROWS = 256
 WO_MAX_ROWS = 1024
 
 PREFILL_ROW_STEP = 16
-PREFILL_ROWS = tuple(range(1024 + PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS + 1, PREFILL_ROW_STEP))
+PREFILL_ROWS = tuple(range(1024 + PREFILL_ROW_STEP, PREFILL_MAX_ROWS + 1, PREFILL_ROW_STEP))
+# Full dense sweep of 1..1024 + step-16 prefill sweep up to 32768 (matches full 1..32768 heuristic set)
+GEMM_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
 
 # Full dense sweep of 1..1024 + discrete MegaMHC prefill buckets (covers all 75 unique templates)
 MHC_ROWS = tuple(range(1, 1025)) + (1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192, 8193, 16384)
-# Full dense sweep of 1..1024 + step-16 prefill sweep (matches full 1..16384 heuristic template set)
-GATE_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
-LMHEAD_ROWS = tuple(range(1, 1025)) + PREFILL_ROWS
+GATE_ROWS = GEMM_ROWS
+LMHEAD_ROWS = GEMM_ROWS
 MOE_RANK_MAX_TOKENS = {
-    # Prefill (EP8, up to 16384 incl. 5120 PD profile) + Decode (EP8/16/32/64/128, incl. 384 DSpark k=5)
-    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 16384),
+    # Prefill (EP8, up to 32768 incl. 5120 PD profile) + Decode (EP8/16/32/64/128, incl. 384 DSpark k=5)
+    8: (256, 384, 512, 1024, 2048, 4096, 5120, 8192, 16384, 32768),
     16: (256, 384, 512, 1024, 2048),
     32: (256, 384, 512, 1024, 2048),
     64: (256, 384, 512, 1024, 2048),
@@ -64,51 +65,36 @@ MOE_RANK_MAX_TOKENS = {
 
 def _build_projection_tasks(dg):
     tasks = []
-    for start in range(1, C2_MAX_ROWS + 1, 256):
-        end = min(start + 255, C2_MAX_ROWS)
+    chunk = 256
+    for i in range(0, len(GEMM_ROWS), chunk):
+        sub_rows = GEMM_ROWS[i : i + chunk]
 
-        def _c2(s=start, e=end):
+        def _c2(rows_list=sub_rows):
             with torch.device("meta"):
                 weight = torch.empty((2 * SWA_KV_WIDTH, HIDDEN_SIZE), dtype=torch.bfloat16)
-                for rows in range(s, e + 1):
+                for rows in rows_list:
                     src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16)
                     out = torch.empty((rows, 2 * SWA_KV_WIDTH), dtype=torch.float32)
                     dg.bf16_gemm_nt(src, weight, out)
 
-        tasks.append((f"PR24599:C2[{start}..{end}]", _c2))
+        tasks.append((f"PR24599:C2[{sub_rows[0]}..{sub_rows[-1]}]", _c2))
 
     width = Q_A_WIDTH + SWA_KV_WIDTH
     scale_cols = HIDDEN_SIZE // (2 * MX_GROUP_SIZE)
-    # Dense decode sweep 1..1024 (covers small ACLGraph sizes like 4/8/16 -> block_m=16)
-    for start in range(1, 1025, 256):
-        end = min(start + 255, 1024)
+    for i in range(0, len(GEMM_ROWS), chunk):
+        sub_rows = GEMM_ROWS[i : i + chunk]
 
-        def _qkv_decode(s=start, e=end):
+        def _qkv(rows_list=sub_rows):
             with torch.device("meta"):
                 weight = torch.empty((width, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
                 weight_scale = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16)
-                for rows in range(s, e + 1):
+                for rows in rows_list:
                     src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
                     scale = torch.empty_strided((rows, scale_cols), (1, rows), dtype=torch.int16)
                     out = torch.empty((rows, width), dtype=torch.bfloat16)
                     dg.fp8_fp4_gemm_nt((src, scale), (weight, weight_scale), out, recipe=(1, 1, MX_GROUP_SIZE))
 
-        tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv_decode))
-
-    for start in range(1024 + PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS + 1, 512):
-        end = min(start + 512 - PREFILL_ROW_STEP, PREFILL_QKV_MAX_ROWS)
-
-        def _qkv_prefill(s=start, e=end):
-            with torch.device("meta"):
-                weight = torch.empty((width, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
-                weight_scale = torch.empty_strided((width, scale_cols), (1, width), dtype=torch.int16)
-                for rows in range(s, e + 1, PREFILL_ROW_STEP):
-                    src = torch.empty((rows, HIDDEN_SIZE), dtype=torch.float8_e4m3fn)
-                    scale = torch.empty_strided((rows, scale_cols), (1, rows), dtype=torch.int16)
-                    out = torch.empty((rows, width), dtype=torch.bfloat16)
-                    dg.fp8_fp4_gemm_nt((src, scale), (weight, weight_scale), out, recipe=(1, 1, MX_GROUP_SIZE))
-
-        tasks.append((f"PR24599:QKV[{start}..{end}]", _qkv_prefill))
+        tasks.append((f"PR24599:QKV[{sub_rows[0]}..{sub_rows[-1]}]", _qkv))
 
     # TransformSF kernels invoked by fp8_fp4_gemm_nt when activation SF is TMA-padded (stride(-1) > rows) or K-major
     def _transform_sf():
@@ -238,14 +224,22 @@ def _build_mega_gate_and_moe_tasks(dg):
                     (f"PR24148:MegaGate[{tag},fr={int(fix_route)},img={int(has_image_bias)},{sub_rows[0]}..{sub_rows[-1]}]", _gate_batch)
                 )
 
-    # MegaMoE: Target (standalone) + DSpark (standalone AND shared_base with Target!)
-    moe_specs = [
-        ("target", TARGET_MOE, (0, 0)),
-        ("dspark", DSPARK_MOE, (0, 0)),
-        ("dspark_shared", DSPARK_MOE, (TARGET_MOE[0], TARGET_MOE[1])),
-    ]
-    for tag, (experts, topk, shared), (base_e, base_k) in moe_specs:
-        for ranks, max_toks_list in MOE_RANK_MAX_TOKENS.items():
+    # MegaMoE: Target (standalone) + DSpark (standalone AND shared_base with Target!),
+    # plus EP8 EPLB (+32 redundant experts -> 416) and its matching DSpark shared_base.
+    for ranks, max_toks_list in MOE_RANK_MAX_TOKENS.items():
+        moe_specs = [
+            ("target", TARGET_MOE, (0, 0)),
+            ("dspark", DSPARK_MOE, (0, 0)),
+            ("dspark_shared", DSPARK_MOE, TARGET_MOE[:2]),
+        ]
+        if ranks == 8:
+            moe_specs.extend(
+                [
+                    ("target_416", EPLB_TARGET_MOE, (0, 0)),
+                    ("dspark_shared_416", DSPARK_MOE, EPLB_TARGET_MOE[:2]),
+                ]
+            )
+        for tag, (experts, topk, shared), (base_e, base_k) in moe_specs:
             for max_toks in max_toks_list:
                 # low_latency=True is only selected for capacity <= 4096 in vLLM/DeepGEMM
                 ll_modes = (True, False) if max_toks <= 4096 else (False,)

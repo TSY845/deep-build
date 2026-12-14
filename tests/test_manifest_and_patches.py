@@ -213,30 +213,59 @@ def test_compiler_hash_patches_strip_installed_dir_and_canonicalize():
 
 def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transform_sf():
     import sys
+    from types import SimpleNamespace
 
     sys.path.insert(0, str(REPO_ROOT / "build"))
     import precompile_deepep as pe
     import precompile_deepgemm as pg
 
-    assert 1 in pg.LMHEAD_ROWS and 128 in pg.LMHEAD_ROWS and 512 in pg.LMHEAD_ROWS and 1024 in pg.LMHEAD_ROWS
-    assert 5120 in pg.LMHEAD_ROWS and 16384 in pg.LMHEAD_ROWS
-    assert 5120 in pg.GATE_ROWS and 12672 in pg.GATE_ROWS and 16384 in pg.GATE_ROWS
+    assert pg.PREFILL_MAX_ROWS == 32768
     assert pg.PREFILL_ROW_STEP == 16
-    assert pg.PREFILL_ROWS[0] == 1040 and pg.PREFILL_ROWS[-1] == 16384 and len(pg.PREFILL_ROWS) == 960
-    qkv_prefill_rows = [
-        rows
-        for start in range(1024 + pg.PREFILL_ROW_STEP, pg.PREFILL_QKV_MAX_ROWS + 1, 512)
-        for rows in range(start, min(start + 512 - pg.PREFILL_ROW_STEP, pg.PREFILL_QKV_MAX_ROWS) + 1, pg.PREFILL_ROW_STEP)
-    ]
-    assert tuple(qkv_prefill_rows) == pg.PREFILL_ROWS
-    assert 5120 in pg.MOE_RANK_MAX_TOKENS[8] and 16384 in pg.MOE_RANK_MAX_TOKENS[8]
+    assert pg.PREFILL_ROWS == tuple(range(1040, 32769, 16))
+    assert len(pg.PREFILL_ROWS) == 1984
+    assert pg.GEMM_ROWS == tuple(range(1, 1025)) + pg.PREFILL_ROWS
+    assert len(pg.GEMM_ROWS) == 3008
+    assert pg.GATE_ROWS == pg.GEMM_ROWS
+    assert pg.LMHEAD_ROWS == pg.GEMM_ROWS
+    assert 1 in pg.GEMM_ROWS and 128 in pg.GEMM_ROWS and 512 in pg.GEMM_ROWS and 1024 in pg.GEMM_ROWS
+    assert 5120 in pg.GEMM_ROWS and 12672 in pg.GEMM_ROWS and 16384 in pg.GEMM_ROWS and 32768 in pg.GEMM_ROWS
+
+    assert 5120 in pg.MOE_RANK_MAX_TOKENS[8] and 16384 in pg.MOE_RANK_MAX_TOKENS[8] and 32768 in pg.MOE_RANK_MAX_TOKENS[8]
     for ep, caps in pg.MOE_RANK_MAX_TOKENS.items():
         assert 384 in caps, f"Missing Decode mnbt=384 for MegaMoE EP{ep}"
+
+    assert pe.ENGRAM_DP_MAX_TOKENS[8] == pg.MOE_RANK_MAX_TOKENS[8]
+    assert pe._part_entries(8) == [48000800, 48002112]
     for dp, caps in pe.ENGRAM_DP_MAX_TOKENS.items():
         assert 384 in caps, f"Missing Decode mnbt=384 for DeepEP DP{dp}"
+
+    # Verify MegaMoE task emission with a mock DeepGEMM module (covers EP8 416 EPLB, shared_base=416, 32K, low_latency)
+    moe_calls: list[dict] = []
+    mock_dg = SimpleNamespace(_C=SimpleNamespace(compile_mega_moe_offline=lambda **kw: moe_calls.append(kw)))
+    for name, fn in pg._build_mega_gate_and_moe_tasks(mock_dg):
+        if name.startswith("PR24148:MegaMoE["):
+            fn()
+    assert len(moe_calls) == 200
+    assert any(
+        c["num_ranks"] == 8 and c["num_experts"] == 416 and c["num_max_tokens_per_rank"] == 32768
+        and c["base_num_experts"] == 0 and c["low_latency"] is False
+        for c in moe_calls
+    )
+    assert any(
+        c["num_ranks"] == 8 and c["num_experts"] == 128 and c["num_max_tokens_per_rank"] == 32768
+        and c["base_num_experts"] == 416 and c["base_num_topk"] == 6 and c["low_latency"] is False
+        for c in moe_calls
+    )
+    assert any(
+        c["num_ranks"] == 8 and c["num_experts"] == 416 and c["num_max_tokens_per_rank"] == 2048
+        and c["low_latency"] is True
+        for c in moe_calls
+    )
+    # EPLB 416 stays scoped to EP8; low_latency=True stays scoped to capacity <= 4096
+    assert all(c["num_ranks"] == 8 for c in moe_calls if c["num_experts"] == 416 or c["base_num_experts"] == 416)
+    assert all(not c["low_latency"] for c in moe_calls if c["num_max_tokens_per_rank"] > 4096)
+
     src = (REPO_ROOT / "build" / "precompile_deepgemm.py").read_text(encoding="utf-8")
     assert "PR24599:TransformSF" in src
     assert "transform_sf_into_required_layout" in src
     assert "has_image_bias" in src
-    assert "range(1, 1025, 256)" in src
-    assert "range(s, e + 1, PREFILL_ROW_STEP)" in src
