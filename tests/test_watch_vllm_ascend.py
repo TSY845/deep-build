@@ -189,8 +189,8 @@ def test_find_missing_wheels_caches_and_rejects_incompatible_arch() -> None:
     suffix = "cann9.3.0.20261210144800"
     specs = watcher.expected_wheel_specs(manifest, suffix)
     assert len(specs) == 6
-    assert specs["deep-ep-ascend"] == ("deep_ep_ascend", "1.1.0+ga161447.p3.cann9.3.0.20261210144800")
-    assert specs["deep-jit-cache-a5"] == ("deep_jit_cache_a5", "26.12.0+p3.cann9.3.0.20261210144800.tl0115")
+    assert specs["deep-ep-ascend"] == ("deep_ep_ascend", "1.1.0+ga161447.p4.cann9.3.0.20261210144800")
+    assert specs["deep-jit-cache-a5"] == ("deep_jit_cache_a5", "26.12.0+p4.cann9.3.0.20261210144800.tl0115")
     calls: list[str] = []
 
     def http_all_present(url: str):
