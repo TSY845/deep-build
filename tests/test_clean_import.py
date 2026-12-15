@@ -89,10 +89,16 @@ def main() -> int:
     print(f"[OK] torch={torch.__version__} (cxx11_abi={torch.compiled_with_cxx11_abi()}), torch_npu={torch_npu.__version__}")
 
     if "deep-gemm-ascend" in selected:
+        import inspect
+
         import deep_gemm
         assert hasattr(deep_gemm._C, "set_projection_cache_only")
         assert hasattr(deep_gemm._C, "ProjectionCacheMiss")
         assert hasattr(deep_gemm._C, "set_offline_device")
+        assert "mma_type" in inspect.signature(deep_gemm.SymmBuffer).parameters
+        assert "mma_type" in inspect.signature(deep_gemm.transform_weights_for_mega_moe).parameters
+        assert "mma_type" in inspect.signature(deep_gemm.fp8_fp4_mega_moe).parameters
+        assert callable(getattr(deep_gemm, "fp4_fp4_mega_moe", None))
         print(f"[OK] deep_gemm={deep_gemm.__version__} ({deep_gemm.__file__})")
         _check_deep_gemm_nonexistent_cache_dir(torch, deep_gemm)
 

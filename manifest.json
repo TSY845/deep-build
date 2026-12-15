@@ -40,7 +40,8 @@
         "projection_cache.patch",
         "deepgemm_offline_target.patch",
         "deepgemm_36core_compat.patch",
-        "deepgemm_compiler_hash.patch"
+        "deepgemm_compiler_hash.patch",
+        "deepgemm_a4w4_megamoe.patch"
       ]
     },
     "deep-ep-ascend": {

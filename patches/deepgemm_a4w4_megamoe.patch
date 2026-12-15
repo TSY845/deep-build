@@ -1,0 +1,994 @@
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 4c0fe01..8655947 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -3,6 +3,7 @@
+ #include <cmath>
+ #include <functional>
+ #include <limits>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -25,9 +26,12 @@ namespace deep_gemm::mega_moe {
+ 
+ namespace py = pybind11;
+ 
++// is_fp4_act selects the A4W4 layout: routed dispatch activations (Linear1 A) are packed FP4.
++// Shared experts stay FP8 x FP8 under both layouts; under A4W4 their Linear1 reads `shared_l1_acts`.
+ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
+                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+-                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
++                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
++                                       bool is_fp4_act = false) {
+     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
+     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
+     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
+@@ -40,7 +44,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
+     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
+                    layout::kCountArrivalBit);
+     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
+-                              num_topk, hidden, intermediate_hidden}};
++                              num_topk, hidden, intermediate_hidden, is_fp4_act}};
+ }
+ 
+ // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
+@@ -88,42 +92,109 @@ static auto get_symm_buffer_size_for_mega_moe(
+     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
+     const std::string& activation, uint32_t num_shared_experts = 0) {
+-    DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
++    // `fp8xfp4`: FP8 activations x FP4 weights. `fp4xfp4` (A4W4): routed Linear1 runs native FP4 x FP4
++    // on packed FP4 dispatch activations; Linear2 stays FP8 x FP4.
++    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
++    const bool is_fp4_act = mma_type == "fp4xfp4";
+     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+-                                         hidden, intermediate_hidden, num_shared_experts);
++                                         hidden, intermediate_hidden, num_shared_experts, is_fp4_act);
+     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
+         const auto workspace = handle.get_workspace(config);
+         const auto& buffer = handle.buffer;
+         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
+         const int64_t num_tokens = config.num_max_tokens_per_rank;
+-        const int64_t hidden = config.hidden, intermediate_hidden = config.intermediate_hidden;
++        const int64_t intermediate_hidden = config.intermediate_hidden;
+         const int64_t num_ring_tokens = config.num_ring_rows;
+         const int64_t shared_intermediate_hidden = config.shared_intermediate_hidden;
+-        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, hidden}, torch::kFloat8_e4m3fn);
++        // Dispatch activations occupy hidden_act_bytes per row: H FP8 elements or H / 2 packed FP4 bytes.
++        // SF views are unchanged (one int16 pair per 64 K elements).
++        const auto act_dtype = config.is_fp4_act ? torch::kInt8 : torch::kFloat8_e4m3fn;
++        const int64_t act_cols = config.hidden_act_bytes;
++        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, act_cols}, act_dtype);
+         auto x_sf = slice_buffer(buffer, workspace.input.acts.sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
+         auto topk_idx = slice_buffer(buffer, workspace.input.topk_idx.offset, {num_tokens, config.num_topk}, torch::kInt64);
+         auto topk_weights = slice_buffer(buffer, workspace.input.topk_weights.offset, {num_tokens, config.num_topk}, torch::kFloat32);
+ 
+-        auto shared_l1_acts_sf = config.num_shared_experts > 0 ? x_sf : torch::Tensor();
++        // Shared Linear1 reads an FP8 copy of the tokens under A4W4, and `x` itself otherwise
++        const bool has_fp8_shared_l1 = config.is_fp4_act and config.num_shared_experts > 0;
++        auto shared_l1_acts = has_fp8_shared_l1 ? slice_buffer(buffer, workspace.shared_l1_acts.data.offset,
++            {num_tokens, config.hidden}, torch::kFloat8_e4m3fn) : x;
++        auto shared_l1_acts_sf = has_fp8_shared_l1 ? slice_buffer(buffer, workspace.shared_l1_acts.sf.offset,
++            {num_tokens, config.num_input_sf_pairs}, torch::kInt16) : x_sf;
+         auto shared_l2_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.data.offset,
+             {num_tokens, shared_intermediate_hidden}, torch::kFloat8_e4m3fn) : torch::Tensor();
+         // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
+         auto shared_l2_acts_sf = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.sf.offset,
+             {config.num_padded_shared_rows * (shared_intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16) : torch::Tensor();
+-        auto l1_acts = slice_buffer(buffer, workspace.routed.l1_acts.data.offset, {num_ring_tokens, hidden}, torch::kFloat8_e4m3fn);
++        auto l1_acts = slice_buffer(buffer, workspace.routed.l1_acts.data.offset, {num_ring_tokens, act_cols}, act_dtype);
+         auto l1_acts_sf = slice_buffer(buffer, workspace.routed.l1_acts.sf.offset, {num_ring_tokens, config.num_input_sf_pairs}, torch::kInt16);
++        // Linear2 inputs remain FP8 E4M3 under both mma types
+         auto l2_acts = slice_buffer(buffer, workspace.routed.l2_acts.data.offset, {num_ring_tokens, intermediate_hidden}, torch::kFloat8_e4m3fn);
+         auto l2_acts_sf = slice_buffer(buffer, workspace.routed.l2_acts.sf.offset,
+             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
+         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
+             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
+         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
+-                               x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
++                               shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
+                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
+     };
+     return std::make_tuple(workspace.num_aligned_bytes, std::function(slice_input_buffers));
+ }
+ 
++// Diagnostic view of the registered GM layout: byte offsets and sizes relative to the buffer base, plus the
++// derived row/block counts. It lets verification tools read payload regions that SymmBuffer does not expose
++// (routed output, source metadata, combine input). Read-only host computation; it never touches a device.
++static std::map<std::string, uint64_t> get_mega_moe_layout_offsets(
++    uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
++    uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
++    const std::string& activation, uint32_t num_shared_experts = 0) {
++    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
++    const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
++                                         hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4");
++    const auto& config = workspace.config;
++    const uint64_t num_tokens = config.num_max_tokens_per_rank, num_ring_rows = config.num_ring_rows;
++    const uint64_t num_pool_rows = config.num_full_pool_rows;
++    const uint64_t num_sf_pairs = config.num_input_sf_pairs, act_bytes = config.hidden_act_bytes;
++    std::map<std::string, uint64_t> offsets;
++    const auto entry = [&offsets](const char* name, uint64_t offset, uint64_t bytes) {
++        offsets[std::string(name) + ".offset"] = offset;
++        offsets[std::string(name) + ".bytes"] = bytes;
++    };
++    entry("input.acts.data", workspace.input.acts.data.offset, num_tokens * act_bytes);
++    entry("input.acts.sf", workspace.input.acts.sf.offset, num_tokens * num_sf_pairs * sizeof(int16_t));
++    entry("input.topk_idx", workspace.input.topk_idx.offset, num_tokens * config.num_topk * sizeof(int64_t));
++    entry("input.topk_weights", workspace.input.topk_weights.offset, num_tokens * config.num_topk * sizeof(float));
++    entry("routed.l1_acts.data", workspace.routed.l1_acts.data.offset, num_ring_rows * act_bytes);
++    entry("routed.l1_acts.sf", workspace.routed.l1_acts.sf.offset, num_ring_rows * num_sf_pairs * sizeof(int16_t));
++    entry("routed.topk_weights", workspace.routed.topk_weights.offset, num_pool_rows * sizeof(float));
++    entry("routed.src_metadata", workspace.routed.src_metadata.offset, num_pool_rows * sizeof(uint32_t));
++    entry("routed.l2_acts.data", workspace.routed.l2_acts.data.offset,
++          num_ring_rows * static_cast<uint64_t>(config.intermediate_hidden));
++    entry("routed.l2_acts.sf", workspace.routed.l2_acts.sf.offset,
++          num_ring_rows * (config.intermediate_hidden / MX_SF_DIVISOR) * sizeof(int16_t));
++    entry("routed.output", workspace.routed.output.offset, num_ring_rows * config.hidden * 2);
++    entry("combine_input", workspace.combine_input.offset,
++          static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * num_tokens * config.hidden * 2);
++    const bool has_fp8_shared_l1 = config.is_fp4_act and config.num_shared_experts > 0;
++    entry("shared_l1_acts.data", workspace.shared_l1_acts.data.offset, has_fp8_shared_l1 ? num_tokens * config.hidden : 0);
++    entry("shared_l1_acts.sf", workspace.shared_l1_acts.sf.offset,
++          has_fp8_shared_l1 ? num_tokens * num_sf_pairs * sizeof(int16_t) : 0);
++    entry("shared_l2_acts.data", workspace.shared_l2_acts.data.offset,
++          config.num_shared_experts > 0 ? config.num_padded_shared_rows * config.shared_intermediate_hidden : 0);
++    entry("shared_l2_acts.sf", workspace.shared_l2_acts.sf.offset,
++          config.num_shared_experts > 0 ? config.num_padded_shared_rows * (config.shared_intermediate_hidden / MX_SF_DIVISOR) * sizeof(int16_t) : 0);
++    entry("expert_recv_count", workspace.expert_recv_count.offset, layout::kNumMaxExperts * sizeof(uint32_t));
++    entry("expert_recv_stats", workspace.expert_recv_stats.offset, layout::kNumMaxExperts * sizeof(uint32_t));
++    offsets["num_aligned_bytes"] = workspace.num_aligned_bytes;
++    offsets["num_ring_rows"] = num_ring_rows;
++    offsets["num_ring_blocks"] = config.get_num_ring_blocks();
++    offsets["num_full_pool_rows"] = num_pool_rows;
++    offsets["num_max_m_blocks"] = config.get_num_max_m_blocks();
++    offsets["hidden_act_bytes"] = act_bytes;
++    offsets["num_local_experts"] = config.num_experts / config.num_ranks;
++    return offsets;
++}
++
+ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
+                                            uint32_t num_k, uint32_t num_experts_per_rank = 0) {
+     const auto& [weights, weights_sf] = weights_tuple;
+@@ -158,18 +229,22 @@ static void fp8_fp4_mega_moe(
+     const bool& fast_math,
+     const std::optional<torch::Tensor>& rms_weight,
+     const std::optional<float>& rms_eps,
+-    const std::optional<bool>& low_latency
++    const std::optional<bool>& low_latency,
++    const std::string& mma_type, const std::optional<torch::Tensor>& debug_l1_output
+ ) {
+     // Config checks
+     const auto [rm, rn, rk] = recipe;
+     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
+     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
++    DJ_HOST_ASSERT(mma_type == "fp8xfp4" or mma_type == "fp4xfp4");
+     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
+     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
++    const bool is_fp4_act = mma_type == "fp4xfp4";
+     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+-    // Use the registered layout dimensions, then validate tensors against them
++    // Use the registered layout dimensions, then validate tensors against them.
++    // The mma type selects the payload layout, so both the view and the size check must see it.
+     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+-                                                              hidden, intermediate_hidden, num_shared_experts).config);
++                                                              hidden, intermediate_hidden, num_shared_experts, is_fp4_act).config);
+     const auto& sym_buffer = handle.buffer;
+     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
+     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
+@@ -216,6 +291,17 @@ static void fp8_fp4_mega_moe(
+     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
+     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+     DJ_HOST_ASSERT(activation_clamp >= 0);
++
++    // Debug-only Linear1 dump (staged verification): BF16 [rows, 2 * intermediate_hidden] at logical pool rows
++    const int debug_mode = runtime->get_mega_moe_debug_mode();
++    DJ_HOST_ASSERT(debug_mode != 2 or debug_l1_output.has_value(), "MegaMoE debug mode 2 requires debug_l1_output");
++    if (debug_l1_output.has_value()) {
++        const auto& debug = debug_l1_output.value();
++        DJ_HOST_ASSERT(debug_mode == 2, "debug_l1_output is consumed only in MegaMoE debug mode 2");
++        DJ_HOST_ASSERT(debug.dim() == 2 and debug.size(1) == 2 * intermediate_hidden and debug.is_contiguous());
++        DJ_HOST_ASSERT(debug.scalar_type() == torch::kBFloat16 and debug.device() == y.device());
++    }
++
+     launch_mega_moe({
+         .workspace = workspace,
+         .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
+@@ -228,6 +314,7 @@ static void fp8_fp4_mega_moe(
+         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
+         .rms_eps = rms_eps.value_or(0.0f),
+         .low_latency = low_latency,
++        .debug_l1_output = debug_l1_output.has_value() ? &debug_l1_output.value() : nullptr,
+     });
+ }
+ 
+@@ -279,6 +366,10 @@ static void register_apis(py::module_& m) {
+           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
+           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
+           py::arg("num_shared_experts") = 0);
++    m.def("get_mega_moe_layout_offsets", &get_mega_moe_layout_offsets,
++          py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
++          py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
++          py::arg("num_shared_experts") = 0);
+     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
+           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
+           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
+@@ -287,7 +378,8 @@ static void register_apis(py::module_& m) {
+           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
+           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
+           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
++          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
++          py::arg("mma_type") = "fp8xfp4", py::arg("debug_l1_output") = py::none());
+     m.def("compile_mega_moe_offline", &compile_mega_moe_offline,
+           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"),
+           py::arg("num_topk"), py::arg("hidden"), py::arg("intermediate_hidden"),
+diff --git a/csrc/apis/runtime.hpp b/csrc/apis/runtime.hpp
+index f64920f..40f050a 100644
+--- a/csrc/apis/runtime.hpp
++++ b/csrc/apis/runtime.hpp
+@@ -80,6 +80,14 @@ static void register_apis(py::module_& m) {
+         return runtime->get_deterministic_algorithms();
+     });
+ 
++    m.def("set_mega_moe_debug_mode", [](const int value) -> void {
++        runtime->set_mega_moe_debug_mode(value);
++    }, py::arg("value"));
++
++    m.def("get_mega_moe_debug_mode", []() -> int {
++        return runtime->get_mega_moe_debug_mode();
++    });
++
+     m.def("npu_sleep", [](const int64_t& sleep_cycles, const uint32_t& marker) -> void {
+         const auto name = marker == 0 ? "sleep" : std::format("sleep_marker_{}", marker);
+         const auto code = std::format(R"(
+diff --git a/csrc/jit/jit.hpp b/csrc/jit/jit.hpp
+index 465ad61..d47c239 100644
+--- a/csrc/jit/jit.hpp
++++ b/csrc/jit/jit.hpp
+@@ -25,6 +25,7 @@ class Runtime {
+     int arch = 0;
+     bool dry_run = false;
+     bool deterministic_algorithms = false;
++    int mega_moe_debug_mode = 0;
+ 
+ public:
+     int get_npu_arch() const {
+@@ -61,6 +62,17 @@ public:
+         return deterministic_algorithms;
+     }
+ 
++    // MegaMoE staged-verification switches, off by default: 1 stops after dispatch, 2 dumps the Linear1 output.
++    // Either value selects a separate JIT specialization; 0 keeps the production kernel.
++    void set_mega_moe_debug_mode(const int value) {
++        DJ_HOST_ASSERT(value == 0 or value == 1 or value == 2);
++        mega_moe_debug_mode = value;
++    }
++
++    int get_mega_moe_debug_mode() const {
++        return mega_moe_debug_mode;
++    }
++
+     static constexpr int kMkAlignment = 256;
+ 
+     static int get_mk_alignment_for_contiguous_layout() {
+diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
+index d4db1bb..83b806c 100644
+--- a/csrc/jit_kernels/mega_moe.hpp
++++ b/csrc/jit_kernels/mega_moe.hpp
+@@ -20,6 +20,8 @@ struct MegaMoEArgs {
+     void* rms_weight;
+     float rms_eps;
+     std::optional<bool> low_latency;
++    // Debug mode 2 only: BF16 [rows, 2 * intermediate_hidden] Linear1 output before SwiGLU
++    const torch::Tensor* debug_l1_output = nullptr;
+ };
+ 
+ static void launch_mega_moe(const MegaMoEArgs& args) {
+@@ -39,11 +41,26 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
+                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
+     }
++
++    // Staged-verification switches compile into separate specializations; mode 0 is the production kernel
++    const int debug_mode = runtime->get_mega_moe_debug_mode();
++    const bool debug_stop_after_dispatch = debug_mode == 1, debug_dump_gmm1 = debug_mode == 2;
++    void* debug_l1_ptr = nullptr;
++    uint32_t debug_l1_num_rows = 0;
++    if (debug_dump_gmm1) {
++        DJ_HOST_ASSERT(args.debug_l1_output != nullptr and args.debug_l1_output->dim() == 2 and
++                       args.debug_l1_output->is_contiguous());
++        debug_l1_ptr = args.debug_l1_output->data_ptr();
++        debug_l1_num_rows = static_cast<uint32_t>(args.debug_l1_output->size(0));
++    }
++
++    // kIsFp4Act comes from the registered layout: it selects native FP4 x FP4 for routed Linear1
+     const auto code = std::format(R"(
+ #include <deep_gemm/mega_moe.hpp>
+ 
+ static void __instantiate() {{
+-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<
++        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+ 
+ )",
+@@ -51,7 +68,8 @@ static void __instantiate() {{
+         config.num_topk, config.hidden, config.intermediate_hidden,
+         is_low_latency, workspace.num_max_progress_blocks,
+         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+-        args.rms_weight != nullptr);
++        args.rms_weight != nullptr,
++        config.is_fp4_act, debug_stop_after_dispatch, debug_dump_gmm1);
+     if (runtime->get_dry_run()) {
+         jit->compile_without_load("mega_moe", code);
+         return;
+@@ -61,7 +79,7 @@ static void __instantiate() {{
+     const auto stream = get_current_npu_stream();
+     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+-                args.sym_buffer, args.rms_weight, args.rms_eps);
++                args.sym_buffer, args.rms_weight, args.rms_eps, debug_l1_ptr, debug_l1_num_rows);
+ }
+ 
+ } // namespace deep_gemm
+diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
+index 841a287..d6c4a00 100644
+--- a/deep_gemm/__init__.py
++++ b/deep_gemm/__init__.py
+@@ -143,6 +143,7 @@ from .mega import (
+     SymmBuffer,
+     transform_weights_for_mega_moe,
+     fp8_fp4_mega_moe,
++    fp4_fp4_mega_moe,
+ )
+ 
+ # Experimental kernels
+diff --git a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
+index 464fac8..c774c78 100644
+--- a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
+@@ -53,9 +53,15 @@ struct Config {
+     uint32_t num_topk;
+     uint32_t hidden;
+     uint32_t intermediate_hidden;
++    // Routed dispatch activations (Linear1 A) are packed FP4 E2M1 instead of FP8 E4M3.
++    // Keep it after the seven geometry fields, which hosts initialize by position.
++    bool is_fp4_act = false;
+ 
+     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
+     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
++    // Whole bytes per activation row: H for FP8, H / 2 for FP4. SFs stay one UE8M0 pair per 64 K.
++    const uint32_t act_elems_per_byte = is_fp4_act ? 2u : 1u;
++    const uint32_t hidden_act_bytes = hidden / act_elems_per_byte;
+ 
+     // Reserve complete sectors of packed index/weight entries
+     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
+@@ -193,6 +199,17 @@ public:
+             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+     };
+ 
++    // Dispatch activations in whole bytes: FP8 E4M3 elements, or two FP4 E2M1 elements per byte.
++    // The SF layout is independent of the activation dtype.
++    struct ActBuffer {
++        Buffer<uint8_t> data;
++        Buffer<int16_t> sf;
++
++        constexpr __aicore__ ActBuffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t elems_per_byte):
++            data{offset, num_rows * ceil_div(num_cols, elems_per_byte), kNumBufferAlignmentBytes},
++            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
++    };
++
+     Config config;
+     uint32_t num_max_progress_blocks;
+ 
+@@ -225,27 +242,28 @@ public:
+     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
+ 
+     struct {
+-        FP8Buffer acts;
++        ActBuffer acts;
+         Buffer<int64_t> topk_idx;
+         Buffer<float> topk_weights;
+     } input{
+-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
++        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.act_elems_per_byte},
+         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
+         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
+     };
+ 
+     struct {
+-        FP8Buffer l1_acts;
++        ActBuffer l1_acts;
+ 
+         // Metadata uses logical rows and never wraps
+         Buffer<float> topk_weights;
+         Buffer<uint32_t> src_metadata;
+ 
+-        // Input SF is token-major; quantized Linear2 SF is K-major within each M-block
++        // Input SF is token-major; quantized Linear2 SF is K-major within each M-block.
++        // Linear2 inputs always stay FP8 (A4W4 only narrows the dispatch activations).
+         FP8Buffer l2_acts;
+         Buffer<bf16_t> output;
+     } routed{
+-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
++        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.act_elems_per_byte},
+         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
+         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
+         .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+@@ -260,6 +278,11 @@ public:
+     // Shared Linear2 inputs; Linear1 reads original tokens
+     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
+ 
++    // Shared Linear1 inputs as FP8. `input.acts` holds packed FP4 under A4W4, so the caller supplies an
++    // FP8 copy of the tokens there; it has no rows where Linear1 can read `input.acts` directly.
++    FP8Buffer shared_l1_acts{
++        next_offset, config.is_fp4_act and config.num_shared_experts > 0 ? config.num_max_tokens_per_rank : 0, config.hidden};
++
+     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
+     Buffer<uint32_t> token_dst_metadata{
+         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
+diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
+index f9f2847..ffd1ed9 100644
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -21,13 +21,19 @@ using layout::kNumCompletionMBlocks;
+ constexpr uint32_t kNumL0Stages = 2;
+ constexpr uint32_t BLOCK_K = L0ASizeBytes / BLOCK_M;
+ 
+-template <uint32_t kMadM>
++template <uint32_t kMadM, typename op_t = float8_e4m3_t>
+ struct MMAConfig {
++    static constexpr uint32_t kPack = is_fp4<op_t>() ? 2u : 1u;
+     static constexpr uint32_t MAD_M = kMadM;
+-    static constexpr uint32_t MAD_K = L0ASizeBytes / kNumL0Stages / MAD_M;
+-    static constexpr uint32_t MAD_N = (L0BSizeBytes / kNumL0Stages / MAD_K) < 128u ? (L0BSizeBytes / kNumL0Stages / MAD_K) : 128u;
++    // FP4 packs two elements per byte, so 32-KiB L0A stages hold MAD_K=256 even at MAD_M=256 (clamped to BLOCK_K).
++    static constexpr uint32_t kRawMadK = L0ASizeBytes * kPack / kNumL0Stages / MAD_M;
++    static constexpr uint32_t MAD_K = kRawMadK < BLOCK_K ? kRawMadK : BLOCK_K;
++    static constexpr uint32_t MAD_N = (L0BSizeBytes * kPack / kNumL0Stages / MAD_K) < 128u ?
++        (L0BSizeBytes * kPack / kNumL0Stages / MAD_K) : 128u;
+     static_assert(MAD_M == 128 or MAD_M == BLOCK_M);
+     static_assert(BLOCK_K % MAD_K == 0 and BLOCK_N % MAD_N == 0);
++    static_assert(MAD_M * MAD_K / kPack <= L0ASizeBytes / kNumL0Stages);
++    static_assert(MAD_N * MAD_K / kPack <= L0BSizeBytes / kNumL0Stages);
+     static_assert(MAD_M * BLOCK_N * sizeof(float) <= L0CSizeBytes);
+ };
+ 
+@@ -42,6 +48,8 @@ constexpr PipeEvent<PIPE_M, PIPE_MTE1> kL0Empty{0};
+ //         shared B        192      3 x 64
+ //         A SF            384      4 x 16
+ //         B SF            448      4 x 16
++//         A4W4 Linear1 is native FP4 (fp4xfp4 only): A takes 3 x 32 in the lower half of each A slot and
++//         its B 3 x 32 in the upper half, loaded by the AIC itself; the L1B ring at 192 then serves Linear2 only
+ // L0A     A                 0      2 x 32
+ // L0B     B                 0      2 x 32
+ // L0C     FP32 accum        0      2 x 64 (M128), 1 x 256 (M256)
+@@ -432,6 +440,13 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+         if (block_phase == sched::BlockPhase::kDone)
+             break;
+ 
++        // Native FP4 Linear1 weights go from GM to L1B on the AIC; AIV0 only serves Linear2 here.
++        // Skipping also drops this task's early combine-reduce steps; the final reduce still covers them.
++        if constexpr (kConfig.is_fp4_act) {
++            if (block_phase == sched::BlockPhase::kLinear1)
++                continue;
++        }
++
+         // Select task weights
+         const bool is_linear1 = block_phase == sched::BlockPhase::kLinear1;
+         const uint32_t num_n_blocks = is_linear1 ? kConfig.get_num_linear1_n_blocks() : kConfig.get_num_linear2_n_blocks();
+@@ -481,8 +496,9 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+     }
+ }
+ 
+-// AIC: shared and routed GEMMs
+-template <const auto& kWorkspace, bool kLowLatency>
++// AIC: shared and routed GEMMs.
++// kDebugStopAfterDispatch is a staged-verification probe: it issues no GEMM and only runs the common cleanup.
++template <const auto& kWorkspace, bool kLowLatency, bool kDebugStopAfterDispatch = false>
+ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
+                                          const layout::Weights& weights, uint32_t core_idx) {
+     constexpr auto& kConfig = kWorkspace.config;
+@@ -512,6 +528,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+     sched::LinearTaskState schedule;
+     sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{};
+     uint32_t l1_stage_idx = 0;
++    // The routed L1B ring advances per K block that AIV0 fills, which excludes native FP4 Linear1 blocks
++    uint32_t l1b_stage_idx = 0;
+     uint32_t sf_stage_idx = 0;
+     uint32_t num_issued_gemms = 0;
+     bool routed_l1b_initialized = false;
+@@ -535,6 +553,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+             continue;
+         }
+ 
++        if constexpr (kDebugStopAfterDispatch)
++            break;
++
+         // Decode the GEMM task
+         const bool is_shared = block_phase == sched::BlockPhase::kSharedLinear1 or block_phase == sched::BlockPhase::kSharedLinear2;
+         const bool is_linear1 = block_phase == sched::BlockPhase::kLinear1 or block_phase == sched::BlockPhase::kSharedLinear1;
+@@ -561,40 +582,66 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+         // Hand L1B over to AIV0 after shared tasks
+         if (not is_shared and not routed_l1b_initialized) {
+             l1_stage_idx = 0;
++            l1b_stage_idx = 0;
+             notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
+             routed_l1b_initialized = true;
+         }
+ 
+-        // Select input data and scales
++        // Select input data and scales.
++        // Native FP4 (A4W4 Linear1) packs two activation elements per byte; SFs stay one UE8M0 pair per 64 K.
++        const bool use_fp4_mma = kConfig.is_fp4_act and is_linear1 and not is_shared;
++        const uint32_t act_pack = use_fp4_mma ? 2u : 1u;
+         const uint32_t input_block_idx = is_shared ? pool_block_idx : kConfig.get_ring_block_idx(pool_block_idx);
+-        const auto input_layout = is_linear1 ?
+-            (is_shared ? kWorkspace.input.acts : kWorkspace.routed.l1_acts) :
+-            (is_shared ? kWorkspace.shared_l2_acts : kWorkspace.routed.l2_acts);
+         const uint64_t input_m_idx = static_cast<uint64_t>(input_block_idx) * BLOCK_M;
+-        const auto input = input_layout.data.get_ptr(buffer, input_m_idx * num_k);
+-        const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
+-
+-        const auto compute = [&]<uint32_t MAD_M>() __aicore__ {
+-            constexpr uint32_t MAD_N = MMAConfig<MAD_M>::MAD_N, MAD_K = MMAConfig<MAD_M>::MAD_K;
+-            constexpr l0a_ptr<float8_e4m3_t> l0a(MAD_M, MAD_K);
+-            constexpr l0b_ptr<float8_e4m3_t> l0b(MAD_N, MAD_K);
++        // Shared Linear1 reads FP8 tokens: `input.acts`, or the caller's FP8 copy under A4W4 where that is packed FP4
++        const uint64_t shared_l1_data_offset = kConfig.is_fp4_act ? kWorkspace.shared_l1_acts.data.offset : kWorkspace.input.acts.data.offset;
++        const auto shared_l1_sf = kConfig.is_fp4_act ? kWorkspace.shared_l1_acts.sf : kWorkspace.input.acts.sf;
++        const uint64_t input_data_offset = is_linear1 ?
++            (is_shared ? shared_l1_data_offset : kWorkspace.routed.l1_acts.data.offset) :
++            (is_shared ? kWorkspace.shared_l2_acts.data.offset : kWorkspace.routed.l2_acts.data.offset);
++        const auto input_sf_layout = is_linear1 ?
++            (is_shared ? shared_l1_sf : kWorkspace.routed.l1_acts.sf) :
++            (is_shared ? kWorkspace.shared_l2_acts.sf : kWorkspace.routed.l2_acts.sf);
++        const auto input = buffer + input_data_offset + input_m_idx * num_k / act_pack;
++        const auto input_sf = input_sf_layout.get_ptr(buffer, input_m_idx * num_sf_pairs);
++
++        const auto compute = [&]<uint32_t MAD_M, typename op_t>() __aicore__ {
++            constexpr bool kTaskIsFp4 = is_fp4<op_t>();
++            constexpr uint32_t kPack = kTaskIsFp4 ? 2u : 1u;
++            constexpr uint32_t MAD_N = MMAConfig<MAD_M, op_t>::MAD_N, MAD_K = MMAConfig<MAD_M, op_t>::MAD_K;
++            constexpr l0a_ptr<op_t> l0a(MAD_M, MAD_K);
+             constexpr l0c_ptr<float> l0c(MAD_M, MAD_N);
++            static_assert(not kTaskIsFp4 or MAD_K % get_frac_k<op_t>() == 0, "FP4 MAD_K must cover whole 64-K fractals");
+             for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
+                 // valid_k remains a multiple of MAD_K, including the final K block
+                 const uint32_t valid_k = min(BLOCK_K, num_k - k_idx);
+                 const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
+                 const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
+ 
+-                // Load shared FP8 weights
+-                if (is_shared) {
++                // Each stage owns one 64-KiB L1A slot. FP8 tiles fill it with A alone; native FP4 tiles are
++                // half that size, so A takes the first half and B the second. Routed FP8 B instead comes
++                // from the L1B ring at 192 KiB that AIV0 fills, which never overlaps the L1A slots.
++                const l1_ptr<op_t, Major::K> l1a_stage(BLOCK_M, BLOCK_K, l1_stage_idx * l1a.size_per_stage());
++                const l1_ptr<op_t, Major::K> l1b_stage(BLOCK_N, BLOCK_K, kTaskIsFp4 ?
++                    l1a_stage.addr + l1a_stage.size_per_stage() :
++                    l1b.addr + (is_shared ? l1_stage_idx : l1b_stage_idx) * l1b.size_per_stage());
++
++                // Weights the AIC loads itself, already in L1 fractal order in GM:
++                // shared FP8 tiles, and the native FP4 Linear1 tiles (the offline transform kept C0 = 64 elements)
++                if (is_shared or kTaskIsFp4) {
+                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+-                    const uint64_t weight_offset = weight_block_idx * BLOCK_N * num_k;
++                    const uint64_t weight_offset = weight_block_idx * BLOCK_N * (num_k / kPack);
++                    const auto weight_l2_mode = is_shared ?
++                        (reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP) :
++                        (pool_block_idx + 1 < expert_cursors[layer_idx].pool_block_end ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM :
++                         (expert_cursors[layer_idx].num_expert_m_blocks > 1 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM :
++                          asc_load_l2_cache_mode::NOTALLOC_KEEP));
+                     asc_set_gm2l1_loop_size(1, 1);
+-                    asc_copy_gm2l1_align(l1b[l1_stage_idx].template ptr<uint8_t>(),
+-                                         const_cast<__gm__ uint8_t*>(task_weights.data + weight_offset + k_idx * BLOCK_N),
+-                                         1, BLOCK_N * valid_k, 0, 0, false,
+-                                         reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
+-                                         BLOCK_N * BLOCK_K, BLOCK_N * BLOCK_K);
++                    asc_copy_gm2l1_align(l1b_stage.template ptr<uint8_t>(),
++                                         const_cast<__gm__ uint8_t*>(task_weights.data + weight_offset + (k_idx / kPack) * BLOCK_N),
++                                         1, BLOCK_N * (valid_k / kPack), 0, 0, false,
++                                         weight_l2_mode,
++                                         BLOCK_N * (BLOCK_K / kPack), BLOCK_N * (BLOCK_K / kPack));
+                 }
+ 
+                 // Load weight scales once per SF chunk
+@@ -612,11 +659,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                                                      (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
+                                                      is_linear1 ? kNumAICores : num_linear1_n_blocks);
+ 
+-                // Load activations and scales
+-                if (not is_shared)
++                // Load activations and scales; the AIC-loaded weights above already waited on this slot
++                if (not is_shared and not kTaskIsFp4)
+                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+-                copy_gm_to_l1(l1a[l1_stage_idx],
+-                              gm_ptr<float8_e4m3_t, Major::K>(num_k, reinterpret_cast<uintptr_t>(input + k_idx)),
++                copy_gm_to_l1(l1a_stage,
++                              gm_ptr<op_t, Major::K>(num_k / kPack, reinterpret_cast<uintptr_t>(input + k_idx / kPack)),
+                               valid_m, valid_k, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                 notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
+ 
+@@ -635,19 +682,22 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                     notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
+                 }
+ 
+-                // Wait for L1 inputs
++                // Wait for L1 inputs. Native FP4 Linear1 shares A's credits for B and never touches AIV0's ring.
+                 wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
+-                if (not is_shared)
+-                    wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
++                if (not is_shared and not kTaskIsFp4)
++                    wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1b_stage_idx);
+ 
+-                // Double-buffer A and B across K
++                // Double-buffer A and B across K.
++                // Keep 32-KiB L0 stages for both dtypes: FP4 MAD_M=256 uses full 32-KiB L0A (MAD_K=256) and
++                // 2048-B L0A_MX per stage, keeping L0A_MX/L0B_MX (data address / 16) slot-compatible across GMM1/GMM2.
++                constexpr uint32_t kL0StageBytes = L0ASizeBytes / kNumL0Stages;
+                 for (uint32_t k_mad_idx = 0; k_mad_idx < valid_k; k_mad_idx += MAD_K) {
+                     const uint32_t sf_pair_idx_in_chunk = (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % kNumSFPairsPerChunk;
+-                    const auto l0a_mad = l0a[l0a_stage_idx].as_mad_aligned(aligned_valid_m, MAD_K);
++                    const auto l0a_mad = l0a_ptr<op_t>(aligned_valid_m, MAD_K, l0a_stage_idx * kL0StageBytes).as_mad_aligned(aligned_valid_m, MAD_K);
+                     // A reuse is covered by the preceding split-N B wait, or this B wait.
+                     if (wait_before_l0a_load)
+                         wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx);
+-                    copy_l1_to_l0a(l0a_mad, l1a[l1_stage_idx], 0, k_mad_idx);
++                    copy_l1_to_l0a(l0a_mad, l1a_stage, 0, k_mad_idx);
+                     if (sf_pair_idx % kNumSFPairsPerChunk == 0 and k_mad_idx == 0)
+                         wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
+                     copy_l1_to_l0a_mx(l0a_mad, l1_sfa[sf_stage_idx], 0, sf_pair_idx_in_chunk, MAD_K);
+@@ -657,8 +707,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                         const auto l0c_mad = l0c[n_idx / MAD_N].as_mad_aligned(aligned_valid_m, MAD_N);
+                         if (n_idx != 0 or not wait_before_l0a_load)
+                             wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx);
+-                        const auto l0b_stage = l0b_ptr<float8_e4m3_t>(MAD_N, MAD_K, l0b_stage_idx * (L0BSizeBytes / kNumL0Stages));
+-                        copy_l1_to_l0b(l0b_stage, l1b[l1_stage_idx], n_idx, k_mad_idx);
++                        const auto l0b_stage = l0b_ptr<op_t>(MAD_N, MAD_K, l0b_stage_idx * (L0BSizeBytes / kNumL0Stages));
++                        copy_l1_to_l0b(l0b_stage, l1b_stage, n_idx, k_mad_idx);
+                         copy_l1_to_l0b_mx(l0b_stage, l1_sfb[sf_stage_idx], n_idx, sf_pair_idx_in_chunk, MAD_K);
+                         // B readiness also covers the earlier A/scales loads on the same MTE1 queue
+                         notify<PIPE_MTE1, PIPE_M>(kL0Full, l0b_stage_idx);
+@@ -701,9 +751,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                     l0a_stage_idx = (l0a_stage_idx + 1) % kNumL0Stages;
+                 }
+ 
+-                // Release L1 after the last L0 load
+-                if (not is_shared)
+-                    notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
++                // Release L1 after the last L0 load.
++                // Only tiles served by AIV0 return an L1B credit; native FP4 Linear1 B leaves with A's slot.
++                if (not is_shared and not kTaskIsFp4) {
++                    notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1b_stage_idx);
++                    l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
++                }
+                 notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                 l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
+                 if ((sf_pair_idx + BLOCK_K / MX_SF_DIVISOR) % kNumSFPairsPerChunk == 0 or k_idx + valid_k == num_k) {
+@@ -712,10 +765,25 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                 }
+             }
+         };
+-        if (valid_m <= 128)
+-            compute.template operator()<128>();
+-        else
+-            compute.template operator()<BLOCK_M>();
++        if constexpr (kConfig.is_fp4_act) {
++            // A4W4: routed Linear1 runs native FP4 x FP4; Linear2 and shared experts stay FP8 x FP8
++            if (use_fp4_mma) {
++                if (valid_m <= 128)
++                    compute.template operator()<128, float4_e2m1x2_t>();
++                else
++                    compute.template operator()<BLOCK_M, float4_e2m1x2_t>();
++            } else {
++                if (valid_m <= 128)
++                    compute.template operator()<128, float8_e4m3_t>();
++                else
++                    compute.template operator()<BLOCK_M, float8_e4m3_t>();
++            }
++        } else {
++            if (valid_m <= 128)
++                compute.template operator()<128, float8_e4m3_t>();
++            else
++                compute.template operator()<BLOCK_M, float8_e4m3_t>();
++        }
+ 
+         asc_store_dev(num_issued_gemms_ptr, ++ num_issued_gemms);
+     }
+@@ -744,12 +812,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+     asc_sync_data_barrier(DSB_DDR);
+ }
+ 
+-// AIV1: epilogue, dispatch, and combine
+-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type>
++// AIV1: epilogue, dispatch, and combine.
++// kDebugStopAfterDispatch pulls every routed block and returns without any GEMM epilogue or combine.
++// kDebugDumpGmm1 copies each routed Linear1 tile to debug_l1_output before the in-place SwiGLU.
++template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type,
++          bool kDebugStopAfterDispatch = false, bool kDebugDumpGmm1 = false>
+ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
+                                           uint32_t num_tokens, uint32_t rank_idx,
+                                           CombineReduceState<kWorkspace>& reduce,
+-                                          float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
++                                          float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps,
++                                          __gm__ bfloat16_t* debug_l1_output, uint32_t debug_l1_num_rows) {
+     constexpr auto& kConfig = kWorkspace.config;
+     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
+     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
+@@ -775,7 +847,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+     constexpr ub_ptr<float> ub_route_weights(1, STORE_BLOCK_M, ub_accum.offset(kNumEpilogueStages));
+     constexpr ub_ptr<int16_t> ub_output_sf(kNumOutputSFPairs, STORE_BLOCK_M, ub_route_weights.offset(1));
+ 
+-    constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
++    // One dispatch token row in bytes: H (FP8) or H / 2 (packed FP4); SFs are unchanged
++    constexpr ub_ptr<uint8_t> ub_pull_token(1, kConfig.hidden_act_bytes, ub_output_sf.offset(kNumEpilogueStages));
+     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
+                                          ub_pull_token.offset(kNumPullStages));
+ 
+@@ -916,8 +989,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
+ 
+             // Pull token data and scales
+-            copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
+-                          kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
++            copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden_act_bytes),
++                          kConfig.hidden_act_bytes, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+             copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+@@ -926,9 +999,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ 
+             // Stage routed inputs
+             wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+-            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
+-                          ub_pull_token[stage_idx].ptr(), 1, kConfig.hidden,
+-                          kConfig.hidden, kWriteThroughShare);
++            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden_act_bytes),
++                          ub_pull_token[stage_idx].ptr(), 1, kConfig.hidden_act_bytes,
++                          kConfig.hidden_act_bytes, kWriteThroughShare);
+             copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
+                           ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
+                           kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+@@ -949,6 +1022,30 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+         }
+     };
+ 
++    if constexpr (kDebugStopAfterDispatch) {
++        // Debug stage probe: pull every routed block and publish kDispatched, with no GEMM, epilogue or
++        // combine. The symmetric buffer then holds the dispatched Linear1 activations for the host to read.
++        comm::wait_until([&]() __aicore__ {
++            if (not metadata_ready and
++                asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
++                asc_sync_data_barrier(DSB_DDR);
++                num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
++                metadata_ready = true;
++            }
++            if (not metadata_ready)
++                return false;
++            if (pull.pool_block_idx != num_routed_m_blocks)
++                advance_dispatch_pull();
++            return pull.pool_block_idx == num_routed_m_blocks;
++        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
++        return;
++    }
++
++    // Debug Linear1 dump. FIX -> UB is observed by PIPE_V (kLinear1Full); MTE3 only reads the tile after V
++    // passes that point, and must finish before the in-place SwiGLU reuses the UB.
++    constexpr PipeEvent<PIPE_V, PIPE_MTE3> kDebugDumpGo{1};
++    constexpr PipeEvent<PIPE_MTE3, PIPE_V> kDebugDumpDone{4};
++
+     struct EpilogueState {
+         sched::LinearTaskState schedule;
+         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
+@@ -1019,6 +1116,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             if (not is_shared)
+                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
+ 
++            if constexpr (kDebugDumpGmm1) {
++                if (not is_shared) {
++                    // Debug only: the Linear1 tile at logical pool rows, ahead of the in-place SwiGLU
++                    const uint64_t debug_row = static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin;
++                    if (debug_row < debug_l1_num_rows) {
++                        const uint32_t num_rows = debug_row + stage_valid_m <= debug_l1_num_rows ?
++                            stage_valid_m : static_cast<uint32_t>(debug_l1_num_rows - debug_row);
++                        notify<PIPE_V, PIPE_MTE3>(kDebugDumpGo);
++                        wait<PIPE_V, PIPE_MTE3>(kDebugDumpGo);
++                        copy_ub_to_gm(debug_l1_output + (debug_row * num_n_blocks + epi.task_idx % num_n_blocks) * BLOCK_N,
++                                      ub_ptr<bfloat16_t>(num_rows, BLOCK_N, ub_accum[stage_idx].addr),
++                                      num_rows, BLOCK_N, static_cast<uint64_t>(num_n_blocks) * BLOCK_N * sizeof(bfloat16_t));
++                        notify<PIPE_MTE3, PIPE_V>(kDebugDumpDone);
++                        wait<PIPE_MTE3, PIPE_V>(kDebugDumpDone);
++                    }
++                }
++            }
++
+             // Apply SwiGLU and quantize one epilogue stage in place
+             const auto ub_input = ub_accum[stage_idx].ptr();
+             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
+@@ -1204,17 +1319,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+     });
+ }
+ 
+-// kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
++// kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload.
++// kIsFp4Act selects the A4W4 layout: packed FP4 dispatch activations and native FP4 x FP4 for routed Linear1,
++// while Linear2 stays FP8 x FP4 and the shared experts stay FP8 x FP8 on `shared_l1_acts`.
++// The debug flags are staged-verification probes, off in production;
++// debug_l1_output is read only under kDebugDumpGmm1.
+ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
+           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+-          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false>
++          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
++          bool kIsFp4Act = false, bool kDebugStopAfterDispatch = false, bool kDebugDumpGmm1 = false>
+ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
+                                             layout::SymBuffer sym_buffer,
+-                                            __gm__ rmsnorm_type* rms_weight, float rms_eps) {
++                                            __gm__ rmsnorm_type* rms_weight, float rms_eps,
++                                            __gm__ bfloat16_t* debug_l1_output, uint32_t debug_l1_num_rows) {
+     static constexpr layout::Workspace kWorkspace{
+-        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
++        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kIsFp4Act},
++        kNumMaxProgressBlocks};
+     constexpr auto& kConfig = kWorkspace.config;
++    static_assert(not (kDebugStopAfterDispatch and kDebugDumpGmm1), "MegaMoE debug probes are exclusive");
+     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
+ 
+     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
+@@ -1238,7 +1361,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+ 
+     // AIC clears controls while AIV finishes vector computation and output stores.
+     if ASCEND_IS_AIC {
+-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
++        aic_gemm_pipeline<kWorkspace, kLowLatency, kDebugStopAfterDispatch>(buffer, num_tokens, rank_idx, weights, core_idx);
+         return;
+     }
+ 
+@@ -1277,18 +1400,23 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+         asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
+         notify_intra_block<PIPE_S, 0>(kMetadataFull);
+ 
+-        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+-        if constexpr (kLowLatency) {
+-            if constexpr (not kRMSNorm)
+-                notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
+-            asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
++        // The dispatch-only probe stops AIV0 after metadata: no weights, epilogue or combine
++        if constexpr (not kDebugStopAfterDispatch) {
++            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
++            if constexpr (kLowLatency) {
++                if constexpr (not kRMSNorm)
++                    notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
++                asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
++            }
++            combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
++            if constexpr (kLowLatency)
++                asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
+         }
+-        combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps);
+-        if constexpr (kLowLatency)
+-            asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
+     } else {
+         // AIV1: epilogue, communication, and early reduction
+-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps);
++        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, rmsnorm_type, kDebugStopAfterDispatch, kDebugDumpGmm1>(
++            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps,
++            debug_l1_output, debug_l1_num_rows);
+     }
+     // Handoff read retirement without waiting for the final output stores.
+     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 8deb179..7312731 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -2,4 +2,5 @@ from .inference import (
+     SymmBuffer,
+     transform_weights_for_mega_moe,
+     fp8_fp4_mega_moe,
++    fp4_fp4_mega_moe,
+ )
+diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
+index e437f67..642e887 100644
+--- a/deep_gemm/mega/inference.py
++++ b/deep_gemm/mega/inference.py
+@@ -29,7 +29,10 @@ class SymmBuffer:
+                  mma_type: str = 'fp8xfp4',
+                  activation: str = 'swiglu',
+                  base: 'SymmBuffer | None' = None):
+-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
++        # `fp4xfp4` (A4W4) packs dispatch activations as FP4 and runs native FP4 x FP4 for routed Linear1.
++        # Shared experts stay FP8 x FP8: under `fp4xfp4` their Linear1 reads `shared_l1_acts`, an FP8 copy of
++        # the tokens the caller must fill (E4M3 with UE8M0 scales per 32), instead of `x`.
++        assert mma_type in ('fp8xfp4', 'fp4xfp4'), f'Unsupported mma_type: `{mma_type}`'
+         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+         self.group = group
+         self.num_experts = num_experts
+@@ -85,10 +88,11 @@ class SymmBuffer:
+         return self.buffer.nbytes
+ 
+ 
+-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
++def _transform_weight_nz(t: torch.Tensor, num_packed_cols: int | None = None) -> torch.Tensor:
+     # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
++    if num_packed_cols is None:
++        num_packed_cols = 16 if t.dtype == torch.int8 else 32
+     shape = t.shape
+-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+     blocks = t.view(torch.uint8).reshape(
+         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
+     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
+@@ -133,10 +137,18 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
+ def transform_weights_for_mega_moe(
+     l1_weights: tuple[torch.Tensor, torch.Tensor],
+     l2_weights: tuple[torch.Tensor, torch.Tensor],
+-    activation: str = 'swiglu'
++    activation: str = 'swiglu',
++    mma_type: str = 'fp8xfp4'
+ ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
++    """Transform routed FP4 or shared FP8 (weight, scale) pairs.
++
++    `mma_type` only affects routed FP4 Linear1 weights. Under `fp4xfp4` (A4W4) the AIC copies them to L1B
++    as native FP4, so the NZ fractal is 32 packed bytes (64 elements) and the scales keep their exponents.
++    Linear2 weights always go through the FP4-to-FP8 expansion on AIV0, which needs 16-byte groups and a +6
++    exponent bias. Shared FP8 weights ignore `mma_type`.
++    """
+     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
++    assert mma_type in ('fp8xfp4', 'fp4xfp4'), f'Unsupported mma_type: `{mma_type}`'
+     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
+     assert len(l1_weights) == len(l2_weights) == 2
+     l1_w, l1_sf = l1_weights
+@@ -152,9 +164,12 @@ def transform_weights_for_mega_moe(
+     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
+     l2_w = _reshape_weights(l2_w)
+     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
+-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
++    is_native_fp4_l1 = mma_type == 'fp4xfp4' and l1_w.dtype == torch.int8
++    l1_w = _transform_weight_nz(l1_w, num_packed_cols=32 if is_native_fp4_l1 else None)
++    l2_w = _transform_weight_nz(l2_w)
+     if l1_w.dtype == torch.int8:
+-        l1_sf = _scale_fp4_weight_sf(l1_sf)
++        if not is_native_fp4_l1:
++            l1_sf = _scale_fp4_weight_sf(l1_sf)
+         l2_sf = _scale_fp4_weight_sf(l2_sf)
+     return (l1_w, l1_sf), (l2_w, l2_sf)
+ 
+@@ -172,13 +187,23 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+                      fast_math: bool = True,
+                      rms_weight: torch.Tensor | None = None,
+                      *, rms_eps: float | None = None,
+-                     low_latency: bool | None = None) -> None:
++                     low_latency: bool | None = None,
++                     mma_type: str | None = None,
++                     debug_l1_output: torch.Tensor | None = None) -> None:
+     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
+ 
+     If `low_latency` is specified, all ranks in the group must pass the same value;
+     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
++
++    The MMA type follows `sym_buffer.mma_type` (`fp8xfp4`, or `fp4xfp4` for A4W4); pass `mma_type`
++    only to assert it explicitly. `debug_l1_output` is a debug-only BF16 `[rows, 2 * intermediate_hidden]`
++    tensor that receives the routed Linear1 output before SwiGLU; it requires
++    `_C.set_mega_moe_debug_mode(2)` and is ignored otherwise.
+     """
+     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
++    if mma_type is not None:
++        assert mma_type == sym_buffer.mma_type, \
++            f'mma_type `{mma_type}` differs from the symmetric buffer `{sym_buffer.mma_type}`'
+     _C.fp8_fp4_mega_moe(
+         y,
+         l1_weights, l2_weights,
+@@ -192,5 +217,10 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+         recipe,
+         activation, activation_clamp,
+         fast_math,
+-        rms_weight, rms_eps, low_latency
++        rms_weight, rms_eps, low_latency,
++        sym_buffer.mma_type, debug_l1_output
+     )
++
++
++# A4W4 alias of `fp8_fp4_mega_moe`: the MMA type is taken from `sym_buffer.mma_type`
++fp4_fp4_mega_moe = fp8_fp4_mega_moe
