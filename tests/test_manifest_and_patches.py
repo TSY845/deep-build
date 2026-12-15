@@ -269,3 +269,104 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     assert "PR24599:TransformSF" in src
     assert "transform_sf_into_required_layout" in src
     assert "has_image_bias" in src
+
+
+def test_precompile_deepgemm_emits_non_paged_mqa_fp4_and_fp8(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+    import precompile_deepgemm as pg
+    import test_cache_integrity as tci
+
+    assert "mqa_logits" in tci.REQUIRED_DG_FAMILIES
+
+    def _fake_tensor(shape, dtype, stride=None):
+        return SimpleNamespace(shape=tuple(shape), dtype=dtype, stride=tuple(stride) if stride is not None else None)
+
+    fake_torch = SimpleNamespace(
+        int8="int8",
+        int16="int16",
+        int32="int32",
+        bfloat16="bfloat16",
+        float8_e4m3fn="float8_e4m3fn",
+        device=lambda name: contextlib.nullcontext(name),
+        empty=lambda shape, dtype: _fake_tensor(shape, dtype),
+        empty_strided=lambda shape, stride, dtype: _fake_tensor(shape, dtype, stride),
+    )
+    monkeypatch.setattr(pg, "torch", fake_torch, raising=False)
+
+    mqa_calls: list[tuple] = []
+    mock_dg = SimpleNamespace(fp8_fp4_mqa_logits=lambda *args: mqa_calls.append(args))
+    dense_tasks = [(name, fn) for name, fn in pg._build_mqa_tasks(mock_dg) if name == "PR24482:DenseMQA"]
+    assert len(dense_tasks) == 1
+    dense_tasks[0][1]()
+
+    assert len(mqa_calls) == 2
+    by_dtype = {call[0][0].dtype: call for call in mqa_calls}
+    assert set(by_dtype.keys()) == {"int8", "float8_e4m3fn"}
+
+    for dtype, expected_dim in (("int8", 64), ("float8_e4m3fn", 128)):
+        (q, q_sf), (kv, kv_sf), weights, cu_start, cu_end, max_seqlen_k = by_dtype[dtype]
+        q_tokens, heads, q_dim = q.shape
+        kv_tokens, kv_dim = kv.shape
+        assert heads == 32 and q_dim == expected_dim and kv_dim == expected_dim
+        assert q_tokens * heads != kv_tokens
+        assert kv.dtype == dtype
+        assert q_sf.shape == (q_tokens * heads, 2) and q_sf.dtype == "int16" and q_sf.stride == (1, q_tokens * heads)
+        assert kv_sf.shape == (kv_tokens, 2) and kv_sf.dtype == "int16" and kv_sf.stride == (1, kv_tokens)
+        assert weights.shape == (q_tokens, heads) and weights.dtype == "bfloat16"
+        assert cu_start.shape == (q_tokens,) and cu_start.dtype == "int32"
+        assert cu_end.shape == (q_tokens,) and cu_end.dtype == "int32"
+        assert max_seqlen_k == kv_tokens
+
+
+def test_cache_integrity_checks_non_paged_mqa_signatures(tmp_path, monkeypatch):
+    import pytest
+    from zipfile import ZipFile
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
+    import test_cache_integrity as tci
+
+    def _build_wheel(path: Path, mqa_entries: list[tuple[str, str]]) -> Path:
+        root = "deep_jit_cache_a5/cache"
+        dg_count = (len(tci.REQUIRED_DG_FAMILIES) - 1) + len(mqa_entries)
+        with ZipFile(path, "w") as zf:
+            zf.writestr("deep_jit_cache_a5/__init__.py", "")
+            zf.writestr(
+                f"{root}/manifest.json",
+                json.dumps({"release_tag": "test", "counts": {"dg_jit": dg_count, "tilelang": 1, "ep_jit": 1}}),
+            )
+            zf.writestr(
+                f"{root}/dg_jit/manifest.json",
+                json.dumps({"core_configs": [[32, 64], [36, 72]], "covered_ep_sizes": [8, 16, 32, 64, 128]}),
+            )
+            for fam in sorted(tci.REQUIRED_DG_FAMILIES - {"mqa_logits"}):
+                zf.writestr(f"{root}/dg_jit/cache/{fam}.0000/.committed", "")
+                zf.writestr(f"{root}/dg_jit/cache/{fam}.0000/kernel.o", b"ELF")
+            for idx, (is_fp4, cores) in enumerate(mqa_entries):
+                key = f"mqa_logits.{idx:04d}"
+                zf.writestr(f"{root}/dg_jit/cache/{key}/.committed", "")
+                zf.writestr(f"{root}/dg_jit/cache/{key}/kernel.o", b"ELF")
+                zf.writestr(
+                    f"{root}/dg_jit/cache/{key}/kernel.asc",
+                    f"auto p = reinterpret_cast<void*>(&mqa_logits_impl<{is_fp4}, 32, 128, 512, 64, 2, 2, 4, {cores}>);\n",
+                )
+            zf.writestr(f"{root}/tilelang/k/ascend-binaries/x/k.aibin", b"AIBIN")
+            zf.writestr(f"{root}/ep_jit/cache/engram.0000/.committed", "")
+            zf.writestr(f"{root}/ep_jit/cache/engram.0000/kernel.o", b"ELF")
+        return path
+
+    good = _build_wheel(
+        tmp_path / "good.whl",
+        [("true", "32"), ("false", "32"), ("true", "36"), ("false", "36")],
+    )
+    tci.verify_bundle(good, run_dg_scan=False)
+
+    missing_fp8_36 = _build_wheel(
+        tmp_path / "missing.whl",
+        [("true", "32"), ("false", "32"), ("true", "36")],
+    )
+    with pytest.raises(AssertionError, match="Missing non-paged mqa_logits signatures"):
+        tci.verify_bundle(missing_fp8_36, run_dg_scan=False)

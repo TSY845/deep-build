@@ -156,13 +156,24 @@ def main() -> int:
                     )
     all_misses["PR24148:MegaGate"] = check_step("PR #24148 MegaGate (384e/top6 & 128e/top3, image_bias=0/1, r=8,64,256)", run_gate)
 
-    # 7. PR #24482 C2 Paged MQA & C1 Sparse MQA
+    # 7. PR #24482 Non-paged MQA, C2 Paged MQA & C1 Sparse MQA
     def run_mqa():
-        tokens, max_ctx, num_pages, pkv = 16, 1024, 16, 64
+        tokens, kv_tokens, max_ctx, num_pages, pkv = 16, 512, 1024, 16, 64
+        weights = torch.ones((tokens, 32), dtype=torch.bfloat16, device=dev)
+
+        # Non-paged dense MQA (FP4 and FP8)
+        cu_start = torch.zeros((tokens,), dtype=torch.int32, device=dev)
+        cu_end = torch.full((tokens,), kv_tokens, dtype=torch.int32, device=dev)
+        q_sf_dense = torch.empty_strided((tokens * 32, 2), (1, tokens * 32), dtype=torch.int16, device=dev).zero_()
+        kv_sf_dense = torch.empty_strided((kv_tokens, 2), (1, kv_tokens), dtype=torch.int16, device=dev).zero_()
+        for qk_dtype, q_dim in ((torch.int8, 64), (torch.float8_e4m3fn, 128)):
+            q_dense = torch.zeros((tokens, 32, q_dim), dtype=qk_dtype, device=dev)
+            kv_dense = torch.zeros((kv_tokens, q_dim), dtype=qk_dtype, device=dev)
+            dg.fp8_fp4_mqa_logits((q_dense, q_sf_dense), (kv_dense, kv_sf_dense), weights, cu_start, cu_end, kv_tokens)
+
         bounds = torch.full((tokens, 1), 128, dtype=torch.int32, device=dev)
         owners = torch.arange(tokens, dtype=torch.int32, device=dev)
         table = torch.arange(max_ctx // pkv, dtype=torch.int32, device=dev).unsqueeze(0).expand(tokens, -1).contiguous()
-        weights = torch.ones((tokens, 32), dtype=torch.bfloat16, device=dev)
         sched = dg.get_paged_mqa_logits_metadata(bounds, 32, owners)
         q = torch.zeros((tokens, 1, 32, 64), dtype=torch.int8, device=dev)
         q_sf = torch.empty_strided((tokens * 32, 2), (1, tokens * 32), dtype=torch.int16, device=dev).zero_()
@@ -178,7 +189,7 @@ def main() -> int:
         q_sf1 = torch.zeros((tokens * 32, 2), dtype=torch.int16, device=dev)
         sched1 = dg.get_paged_sparse_mqa_logits_metadata(vis, table1, owners, pkv1, cands, torch.int8, sb)
         dg.fp8_fp4_paged_sparse_mqa_logits((q, q_sf1), kv1, weights, sched1, max_blks, sb)
-    all_misses["PR24482:MQA"] = check_step("PR #24482 C2 Paged MQA + C1 Sparse MQA", run_mqa)
+    all_misses["PR24482:MQA"] = check_step("PR #24482 Non-paged MQA + C2 Paged MQA + C1 Sparse MQA", run_mqa)
 
     # 8. DeepSelect real NPU execution
     import deep_select

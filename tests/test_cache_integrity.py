@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -19,6 +20,7 @@ REQUIRED_DG_FAMILIES = {
     "mega_mhc",
     "mega_gate",
     "mega_moe",
+    "mqa_logits",
     "paged_mqa_logits",
     "paged_mqa_logits_metadata",
     "paged_sparse_mqa_logits",
@@ -46,7 +48,7 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
         counts = manifest["counts"]
         print(f"Bundle tag: {manifest['release_tag']}, counts: {counts}", flush=True)
 
-        # 1. DeepGEMM cache check (all 10 families + EP8/16/32/64/128 coverage)
+        # 1. DeepGEMM cache check (all 12 families + EP8/16/32/64/128 coverage)
         dg_manifest = json.loads((root / "dg_jit/manifest.json").read_text(encoding="utf-8"))
         dg_committed = sorted((root / "dg_jit/cache").glob("*/.committed"))
         assert len(dg_committed) == counts["dg_jit"] and len(dg_committed) > 0
@@ -54,9 +56,22 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
         missing_fam = REQUIRED_DG_FAMILIES - families
         assert not missing_fam, f"Missing DeepGEMM families: {missing_fam}"
         assert set(dg_manifest.get("covered_ep_sizes", [])) >= {8, 16, 32, 64, 128}
+        core_configs = dg_manifest.get("core_configs", [[32, 64]])
+        assert core_configs, "dg_jit manifest core_configs must not be empty"
+        mqa_sigs: set[tuple[str, int]] = set()
         for p in dg_committed:
             ko = p.parent / "kernel.o"
             assert ko.is_file() and ko.stat().st_size > 0, f"Invalid {ko}"
+            if p.parent.name.startswith("mqa_logits."):
+                asc = p.parent / "kernel.asc"
+                assert asc.is_file(), f"Missing {asc}"
+                compact = re.sub(r"\s+", "", asc.read_text(encoding="utf-8"))
+                m = re.search(r"mqa_logits_impl<(true|false),32,128,512,64,2,2,4,(\d+)>", compact)
+                if m:
+                    mqa_sigs.add((m.group(1), int(m.group(2))))
+        expected_mqa = {(is_fp4, int(aic)) for aic, _vec in core_configs for is_fp4 in ("true", "false")}
+        missing_mqa = expected_mqa - mqa_sigs
+        assert not missing_mqa, f"Missing non-paged mqa_logits signatures (is_fp4, num_cores): {sorted(missing_mqa)}"
 
         # 2. TileLang cache check
         aibins = sorted((root / "tilelang").glob("*/ascend-binaries/*/*.aibin"))
@@ -89,7 +104,6 @@ def verify_bundle(artifact: Path, *, run_dg_scan: bool) -> None:
                 cann_symlink.symlink_to(Path(cann_home).resolve())
                 env["ASCEND_HOME_PATH"] = str(cann_symlink)
                 env["ASCEND_TOOLKIT_HOME"] = str(cann_symlink)
-            core_configs = dg_manifest.get("core_configs", [[32, 64]])
             for aic, vec in core_configs:
                 subprocess.run(
                     [

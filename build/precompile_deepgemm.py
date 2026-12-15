@@ -9,8 +9,8 @@ Covers shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
   - PR #24148: BF16 MegaGate (1..1024 + 1040..32768 step 16, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
                (Target 384e/top6 + EP8 EPLB 416e/top6 + DSpark 128e/top3 standalone & shared_base,
                 EP8/16/32/64/128, max_tokens 256..32768, low_latency True/False)
-  - PR #24482: C1/C2 Paged MQA & Paged Sparse MQA (page=64/128, page_stride=67584/36864/18432/compact,
-               blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
+  - PR #24482: Non-paged MQA (FP4/FP8) + C1/C2 Paged MQA & Paged Sparse MQA (page=64/128,
+               page_stride=67584/36864/18432/compact, blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
 """
 
 import argparse
@@ -266,6 +266,29 @@ def _build_mega_gate_and_moe_tasks(dg):
 
 def _build_mqa_tasks(dg):
     tasks = []
+
+    def _dense_mqa():
+        with torch.device("meta"):
+            q_tokens = 64
+            kv_tokens = 512
+            weights = torch.empty((q_tokens, INDEX_HEADS), dtype=torch.bfloat16)
+            cu_start = torch.empty((q_tokens,), dtype=torch.int32)
+            cu_end = torch.empty((q_tokens,), dtype=torch.int32)
+            sf_cols = INDEX_HEAD_DIM // 64
+            q_sf = torch.empty_strided(
+                (q_tokens * INDEX_HEADS, sf_cols), (1, q_tokens * INDEX_HEADS), dtype=torch.int16
+            )
+            kv_sf = torch.empty_strided((kv_tokens, sf_cols), (1, kv_tokens), dtype=torch.int16)
+            for qk_dtype, q_dim in (
+                (torch.int8, INDEX_HEAD_DIM // 2),
+                (torch.float8_e4m3fn, INDEX_HEAD_DIM),
+            ):
+                q = torch.empty((q_tokens, INDEX_HEADS, q_dim), dtype=qk_dtype)
+                kv = torch.empty((kv_tokens, q_dim), dtype=qk_dtype)
+                dg.fp8_fp4_mqa_logits((q, q_sf), (kv, kv_sf), weights, cu_start, cu_end, kv_tokens)
+
+    tasks.append(("PR24482:DenseMQA", _dense_mqa))
+
     # FlashMLA page strides: 528B*128=67584, 528B*64=33792, 288B*128=36864, 288B*64=18432, plus compact
     for page_kv in (64, 128):
         def _c2_paged_mqa(pkv=page_kv):
