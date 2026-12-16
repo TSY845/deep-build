@@ -50,7 +50,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         checkout = work / "src"
         shutil.copytree(src_dir, checkout, ignore=shutil.ignore_patterns(".git", "build", "*.egg-info"))
 
-        for patch_name in ("deepep_offline_target.patch", "deepep_compiler_hash.patch"):
+        for patch_name in ("deepep_offline_target.patch", "deepep_compiler_hash.patch", "deepep_cpu_offload.patch"):
             patch = (patches_dir / patch_name).resolve()
             run(["git", "apply", str(patch)], cwd=checkout)
             patches_applied.append(patch_name)

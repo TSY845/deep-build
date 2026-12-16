@@ -52,7 +52,8 @@
       "patches": [
         "torch_npu_capture_compat.h",
         "deepep_offline_target.patch",
-        "deepep_compiler_hash.patch"
+        "deepep_compiler_hash.patch",
+        "deepep_cpu_offload.patch"
       ]
     },
     "deep-select-ascend": {

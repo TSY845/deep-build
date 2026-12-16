@@ -1,0 +1,292 @@
+diff --git a/csrc/buffers/engram.hpp b/csrc/buffers/engram.hpp
+index 3de2f67..f71e3ab 100644
+--- a/csrc/buffers/engram.hpp
++++ b/csrc/buffers/engram.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstring>
+ #include <functional>
+ #include <optional>
+ #include <vector>
+@@ -18,6 +19,8 @@ namespace deep_ep {
+ 
+ class EngramBuffer: public BufferBase {
+     std::vector<int> num_engram_entries_per_layer;
++    std::optional<torch::Tensor> host_table;
++    bool registered = false;
+     int engram_hidden = 0;
+     int engram_elem_size = 0;
+     int num_max_engram_tokens = 0;
+@@ -30,13 +33,21 @@ public:
+ 
+     EngramBuffer(const int& rank_idx, const int& num_ranks, const comm::ProcessGroup& group,
+                  const int64_t& num_gpu_bytes, const int64_t& num_rdma_storage_bytes,
+-                 const bool& use_huge1g_page, const int& num_gpu_timeout_secs, const bool& explicitly_destroy):
+-        BufferBase(explicitly_destroy) {
++                 const bool& use_huge1g_page, const int& num_gpu_timeout_secs, const bool& explicitly_destroy,
++                 const std::optional<torch::Tensor>& table):
++        BufferBase(explicitly_destroy), host_table(table) {
+         EP_HOST_ASSERT(num_gpu_bytes > 0 and num_gpu_bytes % kNumAllocationAlignmentBytes == 0);
+         EP_HOST_ASSERT(num_rdma_storage_bytes > 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
+         context = std::make_shared<comm::Context>(
+             group, rank_idx, num_ranks, sizeof(layout::EngramWorkspace), num_gpu_bytes,
+-            num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs);
++            host_table ? 0 : num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs);
++        if (host_table) {
++            EP_HOST_ASSERT(context->hcomm_context->num_scaleup_ranks == num_ranks);
++            EP_HOST_ASSERT(host_table->is_cpu() and host_table->is_contiguous());
++            EP_HOST_ASSERT(host_table->nbytes() / num_ranks == num_rdma_storage_bytes);
++            context->num_rdma_storage_bytes = num_rdma_storage_bytes;
++            context->use_cpu_rdma_storage = true;
++        }
+         main_context = context;
+         auto& workspace = *static_cast<layout::EngramWorkspace*>(context->workspace);
+         context->set_barrier_signals(&workspace.barrier_signals);
+@@ -49,6 +60,9 @@ public:
+     void destroy() override {
+         EP_HOST_ASSERT(not destroyed);
+         comm::barrier(*context, true);
++        if (registered)
++            ACL_CHECK(aclrtHostUnregister(host_table->data_ptr()));
++        host_table.reset();
+         context->finalize();
+         context = nullptr;
+         destroyed = true;
+@@ -98,13 +112,22 @@ public:
+         EP_HOST_ASSERT(sfs.has_value() == (num_engram_sf_packs > 0));
+ 
+         // Write local storage
+-        auto* storage_ptr = context->local_rdma_storage_ptr;
++        auto* storage_ptr = host_table ? host_table->data_ptr() : context->local_rdma_storage_ptr;
+         for (int layer_idx = 0; layer_idx < num_layers; ++ layer_idx) {
+             const auto& storage = storages[layer_idx];
+             EP_HOST_ASSERT(storage.dim() == 2 and storage.size(0) == num_engram_entries_per_layer[layer_idx] and
+                            storage.size(1) == engram_hidden and storage.element_size() == engram_elem_size);
+             EP_HOST_ASSERT(storage.scalar_type() == (num_engram_sf_packs > 0 ? torch::kFloat8_e4m3fn : torch::kBFloat16));
+-            EP_HOST_ASSERT(storage.device().type() == TORCH_DEVICE_NPU and storage.is_contiguous());
++            EP_HOST_ASSERT(storage.is_contiguous());
++            if (host_table) {
++                // CPU table layout is [layer][rank][entry][hidden].
++                EP_HOST_ASSERT(storage.is_cpu());
++                std::memcpy(math::advance_ptr<void>(storage_ptr, context->rank_idx * storage.nbytes()),
++                            storage.data_ptr(), storage.nbytes());
++                storage_ptr = math::advance_ptr<void>(storage_ptr, context->num_ranks * storage.nbytes());
++                continue;
++            }
++            EP_HOST_ASSERT(storage.device().type() == TORCH_DEVICE_NPU);
+ 
+             ACL_CHECK(aclrtMemcpy(
+                 storage_ptr, storage.nbytes(),
+@@ -112,6 +135,14 @@ public:
+             ));
+             storage_ptr = math::advance_ptr<void>(storage_ptr, storage.nbytes());
+         }
++        if (host_table) {
++            comm::barrier(*context, true);
++            if (!registered) {
++                ACL_CHECK(aclrtHostRegisterV2(host_table->data_ptr(), host_table->nbytes(), ACL_HOST_REG_MAPPED));
++                registered = true;
++                ACL_CHECK(aclrtHostGetDevicePointer(host_table->data_ptr(), &context->local_rdma_storage_ptr, 0));
++            }
++        }
+         // Write the local SF shard
+         if (sfs.has_value()) {
+             EP_HOST_ASSERT(static_cast<int>(sfs->size()) == num_layers);
+@@ -185,6 +216,7 @@ public:
+             fetched_sf_ptr = sf_backing.data_ptr();
+         }
+ 
++        EP_HOST_ASSERT(!host_table || registered);
+         // Launch fetch
+         launch_engram_fetch(
+             context->local_rdma_storage_ptr,
+@@ -197,7 +229,7 @@ public:
+             num_engram_sf_packs, num_entries_per_token,
+             num_tokens, num_max_engram_tokens,
+             static_cast<int>(runtime->get_num_ubuf_bytes_per_vec_core()),
+-            runtime->get_num_vec_cores()
++            runtime->get_num_vec_cores(), context->use_cpu_rdma_storage
+         );
+ 
+         // Create hooks
+diff --git a/csrc/kernels/engram/engram.hpp b/csrc/kernels/engram/engram.hpp
+index c032fa9..5ec6ab4 100644
+--- a/csrc/kernels/engram/engram.hpp
++++ b/csrc/kernels/engram/engram.hpp
+@@ -25,7 +25,7 @@ static void launch_engram_fetch(void* storage, void* fetched,
+                                 const int& rank_idx, const int& num_scaleup_ranks, const int& num_hidden_bytes,
+                                 const int& num_sf_packs, const int& num_entries_per_token,
+                                 const int& num_tokens, const int& num_max_tokens,
+-                                const int& num_ub_bytes, const int& num_vec_cores) {
++                                const int& num_ub_bytes, const int& num_vec_cores, bool host_storage) {
+     EP_HOST_ASSERT(num_ub_bytes > 0 and num_vec_cores > 0);
+ 
+     const auto num_stage_bytes = math::align(num_hidden_bytes, kNumUbAlignmentBytes) +
+@@ -45,9 +45,9 @@ static void launch_engram_fetch(void* storage, void* fetched,
+ using namespace deep_ep;
+ 
+ static void __instantiate_kernel() {{
+-    auto ptr = reinterpret_cast<void*>(&engram_fetch_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
++    auto ptr = reinterpret_cast<void*>(&engram_fetch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+-)", num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
++)", host_storage, num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
+         num_entries_per_token, num_max_tokens, num_vec_cores,
+         num_mte_stages, deep_jit::str::join(num_entries_per_layer_strings, ", ")));
+ 
+@@ -66,7 +66,7 @@ static void compile_engram_fetch_offline(
+     const std::vector<int>& num_entries_per_layer,
+     const int& num_scaleup_ranks, const int& num_hidden_bytes,
+     const int& num_sf_packs, const int& num_entries_per_token,
+-    const int& num_max_tokens, const int& num_ub_bytes, const int& num_vec_cores) {
++    const int& num_max_tokens, const int& num_ub_bytes, const int& num_vec_cores, bool host_storage) {
+     EP_HOST_ASSERT(num_ub_bytes > 0 and num_vec_cores > 0 and num_hidden_bytes > 0);
+     EP_HOST_ASSERT(num_scaleup_ranks > 0 and num_entries_per_token > 0 and num_max_tokens > 0);
+ 
+@@ -87,9 +87,9 @@ static void compile_engram_fetch_offline(
+ using namespace deep_ep;
+ 
+ static void __instantiate_kernel() {{
+-    auto ptr = reinterpret_cast<void*>(&engram_fetch_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
++    auto ptr = reinterpret_cast<void*>(&engram_fetch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+-)", num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
++)", host_storage, num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
+         num_entries_per_token, num_max_tokens, num_vec_cores,
+         num_mte_stages, deep_jit::str::join(num_entries_per_layer_strings, ", ")));
+ }
+diff --git a/csrc/python_api.cpp b/csrc/python_api.cpp
+index 5491f41..18cdc6e 100644
+--- a/csrc/python_api.cpp
++++ b/csrc/python_api.cpp
+@@ -50,7 +50,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+         .def("recv", &PPBuffer::recv);
+ 
+     py::class_<EngramBuffer, BufferBase>(m, "EngramBuffer")
+-        .def(py::init<int, int, comm::ProcessGroup, int64_t, int64_t, bool, int, bool>())
++        .def(py::init<int, int, comm::ProcessGroup, int64_t, int64_t, bool, int, bool, std::optional<torch::Tensor>>())
+         .def_readonly("context", &EngramBuffer::context)
+         .def("set_config", &EngramBuffer::set_config)
+         .def("write", &EngramBuffer::write)
+@@ -83,7 +83,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+           py::arg("num_entries_per_layer"), py::arg("num_scaleup_ranks"),
+           py::arg("num_hidden_bytes"), py::arg("num_sf_packs"),
+           py::arg("num_entries_per_token"), py::arg("num_max_tokens"),
+-          py::arg("num_ub_bytes") = 248 * 1024, py::arg("num_vec_cores") = 64);
++          py::arg("num_ub_bytes") = 248 * 1024, py::arg("num_vec_cores") = 64,
++          py::arg("host_storage") = false);
+     m.def("compile_barrier_offline", &compile_barrier_offline,
+           py::arg("num_ranks"), py::arg("num_scaleup_ranks"),
+           py::arg("num_scaleup_jetties") = 64, py::arg("num_scaleout_jetties") = 0,
+diff --git a/deep_ep/buffers/engram.py b/deep_ep/buffers/engram.py
+index fefa75d..a50e949 100644
+--- a/deep_ep/buffers/engram.py
++++ b/deep_ep/buffers/engram.py
+@@ -1,4 +1,7 @@
+ import functools
++import mmap
++import tempfile
++from contextlib import nullcontext
+ from typing import Callable, List, Optional, Tuple
+ 
+ import torch
+@@ -24,13 +27,28 @@ def _accept_legacy_storage_size(init):
+     return wrapper
+ 
+ 
++def _shared_table(group, size):
++    # One private file per buffer. All ranks keep their mappings after unlink.
++    owner = group.rank() == 0
++    with tempfile.NamedTemporaryFile(dir='/dev/shm', prefix='engram-') if owner else nullcontext() as f:
++        if owner:
++            f.truncate(size)
++        name = [f.name if owner else None]
++        dist.broadcast_object_list(name, src=dist.get_global_rank(group, 0), group=group)
++        with open(name[0], 'r+b') as table:
++            mapping = mmap.mmap(table.fileno(), size, flags=mmap.MAP_SHARED)
++        dist.barrier(group)
++        return torch.frombuffer(mapping, dtype=torch.uint8)
++
++
+ class EngramBuffer(BufferBase):
+-    """Engram receive buffer and NPU storage shards in HCCL-registered memory.
++    """Engram receive buffer with HBM shards or a single-node shared CPU table.
+ 
+     Stream usage:
+         All operations run on the current stream.
+     """
+ 
++    SUPPORTS_CPU_RDMA_STORAGE = True
+     barrier = comm.barrier
+     get_comm_stream = comm.get_comm_stream
+     get_physical_domain_size = comm.get_physical_domain_size
+@@ -55,12 +73,9 @@ class EngramBuffer(BufferBase):
+         ``num_rdma_storage_size`` is accepted as a legacy keyword alias for
+         ``num_rdma_storage_bytes``.
+ 
+-        Both regions live on NPU in one HCCL allocation. CPU storage and explicit
+-        QP configuration are unsupported; use ``get_theoretical_config()`` to
+-        obtain the backend defaults. Hybrid mode is a compatibility preference.
++        Receive buffers and scale factors stay on NPU. CPU storage requires
++        one scale-up domain sharing /dev/shm and contiguous CPU input shards.
+         """
+-        if use_cpu_rdma_storage:
+-            raise NotImplementedError('CPU Engram storage is not implemented on Ascend')
+         if sl_idx is not None or num_allocated_qps != 0 or qp_depth != 0 or restrict_rd_atomic:
+             raise NotImplementedError('RDMA service levels and QP configuration are not implemented on Ascend')
+         alignment = _C.get_num_allocation_alignment()
+@@ -72,15 +87,16 @@ class EngramBuffer(BufferBase):
+         self.num_ranks = group.size()
+         self.num_gpu_bytes = num_gpu_bytes
+         self.num_rdma_storage_bytes = num_rdma_storage_bytes
+-        self.use_cpu_rdma_storage = False
++        self.use_cpu_rdma_storage = use_cpu_rdma_storage
+         self.allow_hybrid_mode = allow_hybrid_mode
+         self.num_allocated_qps = 0
+ 
+         super().__init__(explicitly_destroy)
++        table = _shared_table(group, num_rdma_storage_bytes * self.num_ranks) if use_cpu_rdma_storage else None
+         self.runtime = _C.EngramBuffer(
+             self.rank_idx, self.num_ranks, group,
+             num_gpu_bytes, num_rdma_storage_bytes, use_huge1g_page,
+-            num_gpu_timeout_secs, explicitly_destroy)
++            num_gpu_timeout_secs, explicitly_destroy, table)
+         self.context = self.runtime.context
+         self.num_scaleout_ranks, self.num_scaleup_ranks = self.get_logical_domain_size()
+         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
+diff --git a/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp b/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
+index 07fab17..bd2e068 100644
+--- a/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
++++ b/deep_ep/include/deep_ep/impls/engram/engram_fetch.hpp
+@@ -13,7 +13,7 @@
+ 
+ namespace deep_ep {
+ 
+-template <int kNumScaleupRanks, int kNumHiddenBytes, int kNumSFPacks,
++template <bool kHostStorage, int kNumScaleupRanks, int kNumHiddenBytes, int kNumSFPacks,
+           int kNumEntriesPerToken, int kNumMaxTokens, int kNumVecCores,
+           int kNumMTEStages, int... kNumEntriesPack>
+ __global__ __vector__ void engram_fetch_impl(__gm__ void* storage, __gm__ void* fetched,
+@@ -54,7 +54,7 @@ __global__ __vector__ void engram_fetch_impl(__gm__ void* storage, __gm__ void*
+         const auto num_prefix_entries = engram_layout_t::get_num_prefix_entries(layer_idx);
+         const auto layer_indices = indices + static_cast<int64_t>(layer_idx) * num_entries;
+         const auto layer_storage = math::advance_ptr<__gm__ uint8_t>(
+-            storage, engram_layout_t::get_storage_byte_offset(layer_idx, 0));
++            storage, (kHostStorage ? kNumScaleupRanks : 1) * engram_layout_t::get_storage_byte_offset(layer_idx, 0));
+         const auto layer_fetched = math::advance_ptr<__gm__ uint8_t>(
+             fetched, engram_layout_t::get_recv_byte_offset(layer_idx, 0, kNumMaxTokens));
+ 
+@@ -73,10 +73,10 @@ __global__ __vector__ void engram_fetch_impl(__gm__ void* storage, __gm__ void*
+                     record_error_and_trap(layout::DeviceContext::get_error_status(*device_context), layout::kInvalidCommMetadata);
+                 const auto src_entry_idx = global_idx % num_entries_per_rank;
+                 const auto local_entry = math::advance_ptr<__gm__ uint8_t>(
+-                    layer_storage, static_cast<int64_t>(src_entry_idx) * kNumHiddenBytes);
++                    layer_storage, static_cast<int64_t>(kHostStorage ? global_idx : src_entry_idx) * kNumHiddenBytes);
+                 asc_copy_gm2ub_align(
+                     ub_entry,
+-                    layout::get_sym_ptr(engram_workspace.barrier_signals, *device_context, local_entry, src_scaleup_rank_idx),
++                    kHostStorage ? local_entry : layout::get_sym_ptr(engram_workspace.barrier_signals, *device_context, local_entry, src_scaleup_rank_idx),
+                     kNumHiddenBytes
+                 );
+                 if constexpr (kNumSFPacks > 0) {

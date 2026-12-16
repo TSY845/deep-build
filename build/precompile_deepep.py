@@ -72,17 +72,19 @@ def _run_worker(args: argparse.Namespace) -> int:
             # FP8 MX (256B hidden, 4 sf packs) + BF16 (512B hidden, 0 sf packs)
             for hidden_bytes, sf_packs in ((ENGRAM_HEAD_DIM, ENGRAM_HEAD_DIM // 64), (ENGRAM_HEAD_DIM * 2, 0)):
                 for max_toks in max_toks_list:
-                    deep_ep._C.compile_engram_fetch_offline(
-                        num_entries_per_layer=entries,
-                        num_scaleup_ranks=scaleup,
-                        num_hidden_bytes=hidden_bytes,
-                        num_sf_packs=sf_packs,
-                        num_entries_per_token=ENGRAM_ENTRIES_PER_TOKEN,
-                        num_max_tokens=max_toks,
-                        num_ub_bytes=248 * 1024,
-                        num_vec_cores=args.num_vec,
-                    )
-                    engram_count += 1
+                    for host_storage in (False, True) if scaleup == dp_size else (False,):
+                        deep_ep._C.compile_engram_fetch_offline(
+                            num_entries_per_layer=entries,
+                            num_scaleup_ranks=scaleup,
+                            num_hidden_bytes=hidden_bytes,
+                            num_sf_packs=sf_packs,
+                            num_entries_per_token=ENGRAM_ENTRIES_PER_TOKEN,
+                            num_max_tokens=max_toks,
+                            num_ub_bytes=248 * 1024,
+                            num_vec_cores=args.num_vec,
+                            host_storage=host_storage,
+                        )
+                        engram_count += 1
     print(
         f"Queued {engram_count} engram_fetch + {barrier_count} barrier shapes; "
         f"waiting for {args.workers} precompiler threads...",
@@ -155,7 +157,7 @@ def main() -> int:
         )
 
     expected_engram = sum(
-        len(max_toks_list) * 2
+        len(max_toks_list) * 2 * (2 if scaleup == dp_size else 1)
         for dp_size, max_toks_list in ENGRAM_DP_MAX_TOKENS.items()
         for scaleup in SCALEUP_RANKS
         if scaleup <= dp_size
