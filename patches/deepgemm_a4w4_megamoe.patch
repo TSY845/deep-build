@@ -509,13 +509,21 @@ index f9f2847..ffd1ed9 100644
          // Decode the GEMM task
          const bool is_shared = block_phase == sched::BlockPhase::kSharedLinear1 or block_phase == sched::BlockPhase::kSharedLinear2;
          const bool is_linear1 = block_phase == sched::BlockPhase::kLinear1 or block_phase == sched::BlockPhase::kSharedLinear1;
-@@ -561,40 +582,66 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+@@ -561,40 +582,74 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
          // Hand L1B over to AIV0 after shared tasks
          if (not is_shared and not routed_l1b_initialized) {
              l1_stage_idx = 0;
 +            l1b_stage_idx = 0;
              notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
              routed_l1b_initialized = true;
++        } else if (is_shared and routed_l1b_initialized) {
++            // Drain all L1 slots before SharedLinear2 reuses l1b[l1_stage_idx]: under hybrid FP4 Linear1,
++            // l1_stage_idx advances ahead of l1b_stage_idx, so a single-slot kL1AEmpty wait does not cover
++            // an in-flight Routed Linear2 PIPE_MTE1 read from l1b[l1b_stage_idx].
++            wait<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
++            notify<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
++            l1_stage_idx = 0;
++            routed_l1b_initialized = false;
          }
  
 -        // Select input data and scales
