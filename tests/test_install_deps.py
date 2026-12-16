@@ -31,7 +31,7 @@ def test_requirements_follow_manifest_pins(tmp_path: Path) -> None:
     manifest = json.loads(_manifest(tmp_path).read_text(encoding="utf-8"))
     assert install_deps.requirements(manifest) == [
         "torch==2.13.0",
-        "torch-npu==2.13.0.post1",
+        "torch-npu===2.13.0.post1",
         "tilelang==0.1.15",
     ]
 
@@ -41,7 +41,7 @@ def test_requirements_track_changed_pins(tmp_path: Path) -> None:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     assert install_deps.requirements(manifest) == [
         "torch==2.13.1",
-        "torch-npu==2.13.1.post2",
+        "torch-npu===2.13.1.post2",
         "tilelang==0.1.15",
     ]
 
@@ -79,7 +79,7 @@ def test_dry_run_prints_command_without_installing(tmp_path: Path, monkeypatch, 
     assert install_deps.main() == 0
     out = capsys.readouterr().out
     assert "torch==2.13.0" in out
-    assert "torch-npu==2.13.0.post1" in out
+    assert "torch-npu===2.13.0.post1" in out
     assert "tilelang==0.1.15" in out
 
 
@@ -88,7 +88,7 @@ def test_repo_manifest_exposes_all_pins() -> None:
     reqs = install_deps.requirements(manifest)
     assert reqs == [
         f"torch=={manifest['target']['torch']}",
-        f"torch-npu=={manifest['target']['torch_npu']}",
+        f"torch-npu==={manifest['target']['torch_npu']}",
         f"tilelang=={manifest['target']['tilelang']}",
     ]
     assert manifest["target"]["torch_npu"].startswith(manifest["target"]["torch"])

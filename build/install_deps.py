@@ -34,7 +34,9 @@ def requirements(manifest: dict) -> list[str]:
     target = manifest["target"]
     return [
         f"torch=={target['torch']}",
-        f"torch-npu=={target['torch_npu']}",
+        # A plain == also matches +dev builds on the nightly index, which
+        # fail the exact distribution version check in build_all.sh.
+        f"torch-npu==={target['torch_npu']}",
         f"tilelang=={target['tilelang']}",
     ]
 
