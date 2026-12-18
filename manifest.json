@@ -1,5 +1,6 @@
 {
   "release_tag": "public-release-26-12-a5-cann9.3.0",
+  "patch_rev": "p1",
   "target": {
     "hardware": "Ascend950DT",
     "soc_name": "Ascend950DT_9582",

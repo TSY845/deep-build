@@ -43,7 +43,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
         patches_applied.append("torch_npu_capture_compat.h")
 
     commit = subprocess.check_output(["git", "-C", str(src_dir), "rev-parse", "HEAD"], text=True).strip()
-    version = package_version(manifest, spec["base_version"], commit, patch_rev)
+    version = package_version(manifest, spec["base_version"], commit, patch_rev, spec=spec)
 
     with tempfile.TemporaryDirectory(prefix="build-deepep-") as tmp:
         work = Path(tmp)

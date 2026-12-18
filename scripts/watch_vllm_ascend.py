@@ -298,12 +298,13 @@ def expected_wheel_specs(manifest: dict, cann_suffix: str) -> dict[str, tuple[st
     """Return ``{pypi_project: (dist_name, version)}`` for all 6 packages."""
     specs: dict[str, tuple[str, str]] = {}
     for project, spec in manifest["packages"].items():
-        version = common.format_version(spec["base_version"], spec["commit"], suffix=cann_suffix)
+        rev = common.effective_patch_rev(manifest, spec)
+        version = common.format_version(spec["base_version"], spec["commit"], rev, suffix=cann_suffix)
         specs[project] = (project.replace("-", "_"), version)
 
     cache_spec = manifest["cache_package"]
     cache_project = cache_spec["name"]
-    cache_ver = f"{cache_spec['base_version']}+{cann_suffix}.{common.tilelang_tag(manifest)}"
+    cache_ver = common.cache_version(manifest, suffix=cann_suffix)
     specs[cache_project] = (cache_project.replace("-", "_"), cache_ver)
     return specs
 

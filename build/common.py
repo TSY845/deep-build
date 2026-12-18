@@ -114,15 +114,36 @@ def format_version(base_version: str, commit: str, patch_rev: str = "", suffix: 
     return f"{base_version}+{local}"
 
 
-def package_version(manifest: dict, base_version: str, commit: str, patch_rev: str = "") -> str:
+def effective_patch_rev(manifest: dict, spec: dict | None = None, patch_rev: str = "") -> str:
+    """Resolve patch revision: explicit CLI/env arg > package/cache spec > top-level manifest."""
+    if patch_rev:
+        return patch_rev
+    if spec and spec.get("patch_rev"):
+        return str(spec["patch_rev"])
+    return str(manifest.get("patch_rev") or "")
+
+
+def package_version(
+    manifest: dict,
+    base_version: str,
+    commit: str,
+    patch_rev: str = "",
+    *,
+    spec: dict | None = None,
+) -> str:
     """Operator wheel version: `<base>+g<sha>[.patch].cann<ver>.<build>`."""
-    return format_version(base_version, commit, patch_rev, suffix=cann_suffix(manifest))
+    rev = effective_patch_rev(manifest, spec, patch_rev)
+    return format_version(base_version, commit, rev, suffix=cann_suffix(manifest))
 
 
-def cache_version(manifest: dict) -> str:
-    """JIT cache wheel version: `<base>+.cann<ver>.<build>.tl<tilelang>`."""
-    base = manifest["cache_package"]["base_version"]
-    return f"{base}+{cann_suffix(manifest)}.{tilelang_tag(manifest)}"
+def cache_version(manifest: dict, patch_rev: str = "", *, suffix: str | None = None) -> str:
+    """JIT cache wheel version: `<base>+[patch.]cann<ver>.<build>.tl<tilelang>`."""
+    cache_spec = manifest["cache_package"]
+    base = cache_spec["base_version"]
+    rev = effective_patch_rev(manifest, cache_spec, patch_rev)
+    cann_seg = cann_suffix(manifest) if suffix is None else suffix
+    local = f"{rev}.{cann_seg}" if rev else cann_seg
+    return f"{base}+{local}.{tilelang_tag(manifest)}"
 
 
 def cann_home() -> Path:

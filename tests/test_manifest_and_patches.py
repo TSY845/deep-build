@@ -20,6 +20,11 @@ EXPECTED_PACKAGES = {
 def test_manifest_schema_and_commits():
     manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["release_tag"].startswith("public-release-")
+    patch_rev = manifest.get("patch_rev", "")
+    if patch_rev:
+        assert re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", patch_rev), (
+            f"patch_rev {patch_rev!r} must start with a letter and be alphanumeric for PEP 440 local versions"
+        )
     target = manifest["target"]
     assert target["npu_arch"] == "dav-3510"
     assert target["num_aicore_cores"] == 32
@@ -94,21 +99,31 @@ def test_manifest_cann_suffix_and_cache_version():
     import sys
 
     sys.path.insert(0, str(REPO_ROOT / "build"))
-    from common import cache_version, cann_suffix, package_version, tilelang_tag
+    from common import cache_version, cann_suffix, effective_patch_rev, package_version, tilelang_tag
 
     manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
     target = manifest["target"]
+    patch_rev = manifest.get("patch_rev", "")
+    patch_dot = f".{patch_rev}" if patch_rev else ""
+    cache_patch_dot = f"{patch_rev}." if patch_rev else ""
     assert re.fullmatch(r"\d{14}", target["cann_build"])
     assert cann_suffix(manifest) == f"cann{target['cann']}.{target['cann_build']}"
     assert cann_suffix(manifest) == "cann9.3.0.20261203200000"
     assert tilelang_tag(manifest) == "tl0115"
-    assert cache_version(manifest) == "26.12.0+cann9.3.0.20261203200000.tl0115"
+    assert cache_version(manifest) == f"26.12.0+{cache_patch_dot}cann9.3.0.20261203200000.tl0115"
 
     for name, spec in manifest["packages"].items():
-        version = package_version(manifest, spec["base_version"], spec["commit"])
-        assert version == f"{spec['base_version']}+g{spec['commit'][:7]}.cann9.3.0.20261203200000", (
+        version = package_version(manifest, spec["base_version"], spec["commit"], spec=spec)
+        assert version == f"{spec['base_version']}+g{spec['commit'][:7]}{patch_dot}.cann9.3.0.20261203200000", (
             f"{name}: unexpected version {version}"
         )
+
+    # Verify fallback without patch_rev and explicit CLI override precedence.
+    no_patch_manifest = {**manifest, "patch_rev": ""}
+    assert cache_version(no_patch_manifest) == "26.12.0+cann9.3.0.20261203200000.tl0115"
+    assert cache_version(manifest, "p9") == "26.12.0+p9.cann9.3.0.20261203200000.tl0115"
+    assert effective_patch_rev(manifest, {"patch_rev": "p2"}, "") == "p2"
+    assert effective_patch_rev(manifest, {"patch_rev": "p2"}, "p3") == "p3"
 
 
 def test_injected_cann_baseline_overrides_manifest(monkeypatch):
@@ -118,6 +133,9 @@ def test_injected_cann_baseline_overrides_manifest(monkeypatch):
     from common import cache_version, cann_baseline, cann_image, cann_suffix, package_version
 
     manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    patch_rev = manifest.get("patch_rev", "")
+    patch_dot = f".{patch_rev}" if patch_rev else ""
+    cache_patch_dot = f"{patch_rev}." if patch_rev else ""
 
     monkeypatch.setenv("DEEP_CANN_VERSION", "9.4.0-beta.2")
     monkeypatch.setenv("DEEP_CANN_BUILD", "20270101000000")
@@ -126,10 +144,10 @@ def test_injected_cann_baseline_overrides_manifest(monkeypatch):
     assert cann_baseline(manifest) == ("9.4.0-beta.2", "20270101000000")
     assert cann_suffix(manifest) == "cann9.4.0.beta.2.20270101000000"
     assert cann_image().endswith("9.4.0-beta.2_20270101000000-950-ubuntu22.04-py3.12")
-    assert cache_version(manifest) == "26.12.0+cann9.4.0.beta.2.20270101000000.tl0115"
+    assert cache_version(manifest) == f"26.12.0+{cache_patch_dot}cann9.4.0.beta.2.20270101000000.tl0115"
     assert (
         package_version(manifest, "0.1.6", "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7")
-        == "0.1.6+gfd5d22d.cann9.4.0.beta.2.20270101000000"
+        == f"0.1.6+gfd5d22d{patch_dot}.cann9.4.0.beta.2.20270101000000"
     )
 
 

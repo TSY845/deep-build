@@ -219,7 +219,8 @@ if wants deep-jit-cache-a5; then
     --dg-dir "$OUT_DIR/work/dg_jit" \
     --tl-dir "$OUT_DIR/work/tilelang" \
     --ep-dir "$OUT_DIR/work/ep_jit" \
-    --wheel-out "$OUT_DIR/wheels"
+    --wheel-out "$OUT_DIR/wheels" \
+    "${PATCH_ARG[@]}"
   CACHE_WHEEL=$(ls "$OUT_DIR/wheels/"deep_jit_cache_a5-*.whl)
   python3 "$REPO_ROOT/tests/test_wheel_abi.py" --max-glibc 2.35 "$CACHE_WHEEL"
   python3 "$REPO_ROOT/tests/test_cache_integrity.py" "$CACHE_WHEEL"

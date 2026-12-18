@@ -15,7 +15,7 @@ def build(src_dir: Path, out_dir: Path, patch_rev: str = "") -> Path:
     manifest = load_manifest()
     spec = manifest["packages"]["tile-kernels"]
     commit = subprocess.check_output(["git", "-C", str(src_dir), "rev-parse", "HEAD"], text=True).strip()
-    version = package_version(manifest, spec["base_version"], commit, patch_rev)
+    version = package_version(manifest, spec["base_version"], commit, patch_rev, spec=spec)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="build-tilekernels-") as tmp:

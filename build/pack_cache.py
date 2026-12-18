@@ -129,6 +129,7 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=None, help="Optional output directory or .tar.gz path")
     p.add_argument("--wheel-out", type=Path, default=None, help="Output directory for deep-jit-cache-a5 .whl")
     p.add_argument("--bisheng-version", default=None, help="Override bisheng version string (useful when repacking)")
+    p.add_argument("--patch-rev", default="", help="Optional patch revision overriding manifest.json")
     p.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     args = p.parse_args()
 
@@ -138,7 +139,7 @@ def main() -> int:
     repo_manifest = load_manifest(args.manifest.resolve())
     release_tag = repo_manifest["release_tag"]
     cache_pkg = repo_manifest["cache_package"]
-    version = cache_version(repo_manifest)
+    version = cache_version(repo_manifest, args.patch_rev)
     cann_version, cann_build = cann_baseline(repo_manifest)
     target_meta = {**repo_manifest["target"], "cann": cann_version, "cann_build": cann_build}
 
