@@ -216,6 +216,16 @@ def test_replace_exact_fails_on_drift():
         replace_exact("a=2", "a=1", "a=9")
 
 
+def test_deepep_source_patch_order(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    from build_deep_ep import SOURCE_PATCHES
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    patches = manifest["packages"]["deep-ep-ascend"]["patches"]
+    assert SOURCE_PATCHES == tuple(name for name in patches if name.endswith(".patch"))
+    assert SOURCE_PATCHES.index("deepep_cpu_offload.patch") < SOURCE_PATCHES.index("deepep_direct_clos_eid.patch")
+
+
 def test_compiler_hash_patches_strip_installed_dir_and_canonicalize():
     manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
     for pkg, patch_name, builder in (

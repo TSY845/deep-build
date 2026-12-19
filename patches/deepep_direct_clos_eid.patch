@@ -1,0 +1,170 @@
+diff --git a/csrc/comm/topology.cpp b/csrc/comm/topology.cpp
+--- a/csrc/comm/topology.cpp
++++ b/csrc/comm/topology.cpp
+@@ -28,6 +28,7 @@
+
+ struct LocalTopology {
+     std::string instance, plane, eid;
++    int physical_device_id = -1;
+ };
+
+ struct TopologyReport {
+@@ -87,15 +88,18 @@
+     TORCH_CHECK(static_cast<bool>(local_rank_info), "cannot identify physical device ", physical_device_id);
+
+     for (const auto layer_info: local_rank_info["level_list"]) {
+-        // Layer 1 carries one address per rank, unlike mesh.
++        // Keep DeepEP's first-address selection on multi-plane fabrics.
++        // infer_scaleup_ranks checks that the selected planes agree within each domain.
+         if (py::int_(layer_info["net_layer"]).cast<int>() != 1)
+             continue;
+         TORCH_CHECK(layer_info["net_type"].cast<std::string>() == "CLOS",
+                     "automatic scale-up discovery requires a CLOS layer 1");
+-        const auto addr_info = layer_info["rank_addr_list"][py::int_(0)];
++        const auto addresses = layer_info["rank_addr_list"].cast<py::list>();
++        TORCH_CHECK(addresses.size() > 0, "scale-up layer has no address");
++        const auto addr_info = addresses[0];
+         LocalTopology local_topology{layer_info["net_instance_id"].cast<std::string>(),
+                                      addr_info["plane_id"].cast<std::string>(),
+-                                     addr_info["addr"].cast<std::string>()};
++                                     addr_info["addr"].cast<std::string>(), physical_device_id};
+         TORCH_CHECK(not local_topology.instance.empty() and local_topology.instance.size() < sizeof(TopologyReport{}.instance) and
+                     not local_topology.plane.empty() and local_topology.plane.size() < sizeof(TopologyReport{}.plane),
+                     "invalid scale-up instance or plane ID in topology report");
+@@ -149,7 +153,7 @@
+             errors += "rank " + std::to_string(rank) + ": " + peers[rank].error + "; ";
+     TORCH_CHECK(errors.empty(), "scale-up topology discovery failed: ", errors);
+     const auto num_scaleup_ranks = infer_scaleup_ranks(peers);
+-    return cache_topology(group, {num_scaleup_ranks, local.eid});
++    return cache_topology(group, {num_scaleup_ranks, local.eid, local.physical_device_id});
+ }
+
+ std::tuple<int, int> get_physical_domain_size(const ProcessGroup& group) {
+diff --git a/csrc/comm/topology.hpp b/csrc/comm/topology.hpp
+--- a/csrc/comm/topology.hpp
++++ b/csrc/comm/topology.hpp
+@@ -10,6 +10,7 @@
+ struct Topology {
+     int num_scaleup_ranks;
+     std::string scaleup_eid;
++    int physical_device_id = -1;
+ };
+
+ // Collective on the first call for `group` and cached locally for subsequent calls.
+diff --git a/csrc/kernels/comm/hcomm.hpp b/csrc/kernels/comm/hcomm.hpp
+--- a/csrc/kernels/comm/hcomm.hpp
++++ b/csrc/kernels/comm/hcomm.hpp
+@@ -21,6 +21,7 @@
+ #include <deep_ep/common/exception.hpp>
+ #include <deep_ep/layout/common/context.hpp>
+
++#include "scaleup_endpoint.hpp"
+ #include "symmetric.hpp"
+ #include "../../comm/topology.hpp"
+
+@@ -132,7 +133,7 @@
+             if (num_scaleout_ranks > 1)
+                 local.scaleout = create_scaleout_endpoints();
+             if (num_scaleup_ranks > 1)
+-                create_scaleup_endpoints(topology.scaleup_eid, local);
++                create_scaleup_endpoints(topology, local);
+             const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
+             if (num_scaleup_ranks > 1) {
+                 acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
+@@ -247,36 +248,30 @@
+     // Every scale-up peer shares one local endpoint, so the whole block needs a single port. The
+     // endpoints themselves stay one per channel: a shared endpoint would share one Jetty, which
+     // the concurrent AIVs cannot use.
+-    void create_scaleup_endpoints(const std::string& scaleup_eid, PeerEndpoints& local) {
++    void create_scaleup_endpoints(const comm::Topology& topology, PeerEndpoints& local) {
+         // The scale-up layer gives every rank one address shared by all of its peers, so the local
+         // endpoint is that address rather than one of the node-local mesh ports.
+-        EP_HOST_ASSERT(not scaleup_eid.empty() and "scale-up topology has no endpoint");
+-        const auto eid = from_hex(scaleup_eid);
+-        EP_HOST_ASSERT(eid.size() == sizeof(CommAddr{}.eid) and "the scale-up endpoint id is malformed");
+-        std::optional<EndpointDesc> desc;
+-        for (const auto& candidate: enumerate_local_endpoints())
+-            if (candidate.protocol == COMM_PROTOCOL_UBC_CTP and
+-                std::memcmp(candidate.commAddr.raws, eid.data(), eid.size()) == 0)
+-                desc = candidate;
+-        EP_HOST_ASSERT(desc.has_value() and "the device reports no UBC_CTP endpoint");
++        EP_HOST_ASSERT(not topology.scaleup_eid.empty() and "scale-up topology has no endpoint");
++        const auto desc = comm::select_scaleup_endpoint(
++            from_hex(topology.scaleup_eid), topology.physical_device_id, num_scaleout_ranks, enumerate_local_endpoints);
+         EP_HOST_ASSERT(math::max(num_scaleup_jetties, num_scaleup_ranks - 1) <= kNumMaxScaleupRanks);
+
+         const auto mem = registration();
+         scaleup_jetty_endpoints.resize(num_scaleup_jetties);
+         scaleup_jetty_mem_handles.resize(num_scaleup_jetties);
+         for (int i = 0; i < num_scaleup_jetties; ++ i) {
+-            HCOMM_CHECK(HcommEndpointCreate(&*desc, &scaleup_jetty_endpoints[i]));
++            HCOMM_CHECK(HcommEndpointCreate(&desc, &scaleup_jetty_endpoints[i]));
+             HCOMM_CHECK(HcommMemReg(scaleup_jetty_endpoints[i], buffer_uid.c_str(), &mem,
+                                     &scaleup_jetty_mem_handles[i]));
+         }
+
+         // The block-wide read/write mapping uses its own UB_MEM endpoint, like HCCL.
+-        auto mem_desc = *desc;
++        auto mem_desc = desc;
+         mem_desc.protocol = COMM_PROTOCOL_UB_MEM;
+         HCOMM_CHECK(HcommEndpointCreate(&mem_desc, &scaleup_mem_endpoint));
+         HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoint, buffer_uid.c_str(), &mem, &scaleup_mem_handle));
+         local.scaleup_mem = {mem_desc, get_listen_port(scaleup_mem_endpoint)};
+-        local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
++        local.scaleup = {desc, get_listen_port(scaleup_jetty_endpoints.front())};
+     }
+
+     HcommChannelDesc make_peer_desc(const EndpointEntry& remote) const {
+diff --git a/csrc/kernels/comm/scaleup_endpoint.hpp b/csrc/kernels/comm/scaleup_endpoint.hpp
+new file mode 100644
+--- /dev/null
++++ b/csrc/kernels/comm/scaleup_endpoint.hpp
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <string_view>
++
++#include <acl/acl_rt.h>
++#include <hcomm/hcomm_res.h>
++
++#include <deep_ep/common/exception.hpp>
++
++namespace deep_ep::comm {
++
++template <typename Enumerate>
++EndpointDesc select_scaleup_endpoint(std::string_view eid, int topology_device, int num_scaleout_ranks,
++                                     Enumerate enumerate) {
++    EP_HOST_ASSERT(eid.size() == sizeof(CommAddr{}.eid) and "the scale-up endpoint id is malformed");
++    if (num_scaleout_ranks != 1) {
++        std::optional<EndpointDesc> match;
++        for (const auto& candidate: enumerate())
++            if (candidate.protocol == COMM_PROTOCOL_UBC_CTP and
++                std::memcmp(candidate.commAddr.raws, eid.data(), eid.size()) == 0)
++                match = candidate;
++        EP_HOST_ASSERT(match.has_value() and "the device reports no UBC_CTP endpoint");
++        return *match;
++    }
++
++    // Enumerating every endpoint can fail during IP resolution for an unrelated
++    // transport. Topology discovery already selected and checked the layer-1 plane.
++    EP_HOST_ASSERT(eid.find_first_not_of('\0') != std::string_view::npos and "invalid all-zero CLOS EID");
++    int32_t device = -1, physical_device = -1;
++    ACL_CHECK(aclrtGetDevice(&device));
++    ACL_CHECK(aclrtGetPhyDevIdByUserDevId(device, &physical_device));
++    EP_HOST_ASSERT(physical_device >= 0 and physical_device == topology_device and
++                   "the current device does not match the cached CLOS topology");
++
++    EndpointDesc desc;
++    EP_HOST_ASSERT(EndpointDescInit(&desc, 1) == 0);
++    desc.protocol = COMM_PROTOCOL_UBC_CTP;
++    desc.loc.locType = ENDPOINT_LOC_TYPE_DEVICE;
++    desc.loc.device.devPhyId = physical_device;
++    desc.commAddr.type = COMM_ADDR_TYPE_EID;
++    std::memcpy(desc.commAddr.eid, eid.data(), eid.size());
++    return desc;
++}
++
++}  // namespace deep_ep::comm

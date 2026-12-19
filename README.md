@@ -40,6 +40,18 @@ export EP_JIT_CACHE_DIR="/tmp/deep_ep_jit:${CACHE_DIR}/ep_jit"
 export TILELANG_CACHE_DIR="${CACHE_DIR}/tilelang"
 ```
 
+### DeepEP CLOS endpoint selection
+
+Within one scale-up domain, DeepEP uses each rank's first layer-1 CLOS EID
+directly, even when ranks report different numbers of addresses. The existing
+topology check requires all selected addresses to belong to the same plane.
+This avoids IP lookups for unrelated Ethernet endpoints during buffer
+initialization without changing the plane selection or requiring a new setting.
+
+Groups spanning multiple domains retain HCOMM endpoint enumeration.
+Mismatched planes within a domain, a stale device mapping or an invalid
+direct EID fail initialization. Use the same patched wheel on every rank.
+
 ## Build Locally
 
 No NPU device is required. Inside an AArch64 CANN base container:
