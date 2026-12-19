@@ -50,6 +50,7 @@ def build(src_dir: Path, patches_dir: Path, out_dir: Path, plat: str, patch_rev:
             "deepgemm_offline_target.patch",
             "deepgemm_36core_compat.patch",
             "deepgemm_compiler_hash.patch",
+            "deepgemm_mqa_l2_cache_hint.patch",
         ):
             patch = (patches_dir / patch_name).resolve()
             run(["git", "apply", str(patch)], cwd=checkout)

@@ -1,0 +1,22 @@
+diff --git a/deep_gemm/include/deep_gemm/mqa_logits.hpp b/deep_gemm/include/deep_gemm/mqa_logits.hpp
+index b835faf..36cb00a 100644
+--- a/deep_gemm/include/deep_gemm/mqa_logits.hpp
++++ b/deep_gemm/include/deep_gemm/mqa_logits.hpp
+@@ -355,7 +355,7 @@ __aicore__ inline void mqa_logits_core_impl(
+                 }
+                 if constexpr (kIsPaged) {
+                     const asc_load_l2_cache_mode kv_load_hint = scheduler.has_multiple_q_blocks()
+-                        ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
++                        ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
+                     if constexpr (kIsPaged and kUseAscendKVLayout) {
+                         asc_set_gm2l1_loop_size(1, 1);
+@@ -509,7 +509,7 @@ __aicore__ inline void mqa_logits_core_impl(
+                     return;
+                 sf_num_pages[sf_stage_idx] = num_pages;
+                 const asc_load_l2_cache_mode sf_load_hint = sf_scheduler.has_multiple_q_blocks()
+-                    ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
++                    ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+                 asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event_t(kSFLoadEventIdx + sf_stage_idx));
+                 for (uint32_t compact_page = 0; compact_page < num_pages; compact_page += 2) {
+                     uint32_t first_page, page_gap;
