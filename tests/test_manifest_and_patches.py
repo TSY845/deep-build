@@ -122,8 +122,8 @@ def test_manifest_cann_suffix_and_cache_version():
     no_patch_manifest = {**manifest, "patch_rev": ""}
     assert cache_version(no_patch_manifest) == "26.12.0+cann9.3.0.20261203200000.tl0115"
     assert cache_version(manifest, "p9") == "26.12.0+p9.cann9.3.0.20261203200000.tl0115"
-    assert effective_patch_rev(manifest, {"patch_rev": "p2"}, "") == "p2"
-    assert effective_patch_rev(manifest, {"patch_rev": "p2"}, "p3") == "p3"
+    assert effective_patch_rev(manifest, {"patch_rev": "p8"}, "") == "p8"
+    assert effective_patch_rev(manifest, {"patch_rev": "p8"}, "p9") == "p9"
 
 
 def test_injected_cann_baseline_overrides_manifest(monkeypatch):
