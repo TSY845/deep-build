@@ -2,8 +2,9 @@ name: Watch vllm-ascend A5 CANN PRs
 
 on:
   schedule:
-    # Poll open PRs on vllm-project/vllm-ascend touching Dockerfile.a5* every 30 minutes.
-    - cron: "*/30 * * * *"
+    # Poll open PRs on vllm-project/vllm-ascend touching Dockerfile.a5* every 30 minutes
+    # at off-peak minutes to avoid GitHub Actions :00/:30 scheduler congestion.
+    - cron: "13,43 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
