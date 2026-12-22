@@ -226,7 +226,7 @@ def test_deepep_source_patch_order(monkeypatch):
     assert SOURCE_PATCHES.index("deepep_cpu_offload.patch") < SOURCE_PATCHES.index("deepep_direct_clos_eid.patch")
 
 
-def test_flashmla_36core_patch_registered_and_clamps_num_sm(monkeypatch):
+def test_flashmla_36core_patch_registered_and_dynamic_num_sm(monkeypatch):
     monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
     from build_flash_mla import SOURCE_PATCHES
 
@@ -236,8 +236,8 @@ def test_flashmla_36core_patch_registered_and_clamps_num_sm(monkeypatch):
     assert "flashmla_36core_compat.patch" in patches
 
     patch_text = (REPO_ROOT / "patches" / "flashmla_36core_compat.patch").read_text(encoding="utf-8")
-    assert "params.num_sm >= GRID_SHAPE" in patch_text
-    assert "launch_params.num_sm = GRID_SHAPE" in patch_text
+    assert "q_tokens_per_job_step" in patch_text
+    assert "min(total_q * NUM_HEAD_SPLITS, (uint32_t)params.num_sm)" in patch_text
     assert "--patches" in (REPO_ROOT / "scripts" / "build_all.sh").read_text(encoding="utf-8")
 
 

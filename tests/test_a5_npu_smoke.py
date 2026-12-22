@@ -203,36 +203,37 @@ def main() -> int:
     print(f"  [OK] deep_select.topk executed on A5 NPU ({(time.perf_counter()-t0)*1000:.1f} ms, align=({inp_align},{out_align}))")
 
     # 9. FlashMLA real NPU load + sparse_prefill_fwd + fused_norm_rope_attn_rope_cast_fwd execution
-    #    (s_q=4096 > 2048 exercises multi-iteration SF transpose stride under 36-core clamp)
+    #    (s_q=4096 > sms*64 exercises multi-wave SF transpose stride on both 32-core [2048] and 36-core [2304])
     import flash_mla_ascend
     so = flash_mla_ascend.load()
     t0 = time.perf_counter()
-    s_q, h_q, d_qk, s_kv, topk = 64, 64, 512, 128, 128
-    q_fmla = torch.randn((s_q, h_q, d_qk), dtype=torch.bfloat16, device=dev)
+    s_q, d_qk, s_kv, topk = 64, 512, 128, 128
     kv_fmla = torch.randn((s_kv, 1, d_qk), dtype=torch.bfloat16, device=dev)
-    idx_fmla = torch.arange(topk, dtype=torch.int32, device=dev).view(1, 1, topk).expand(s_q, 1, topk).contiguous()
-    out_fmla = torch.ops.flash_mla.sparse_prefill_fwd(q_fmla, kv_fmla, idx_fmla, d_qk ** -0.5, d_qk, None, None)
-    assert len(out_fmla) == 3 and out_fmla[0].shape == (s_q, h_q, d_qk)
-    assert all(torch.isfinite(t).all() for t in out_fmla), "Non-finite output from sparse_prefill_fwd"
+    for h_q in (64, 128):
+        q_fmla = torch.randn((s_q, h_q, d_qk), dtype=torch.bfloat16, device=dev)
+        idx_fmla = torch.arange(topk, dtype=torch.int32, device=dev).view(1, 1, topk).expand(s_q, 1, topk).contiguous()
+        out_fmla = torch.ops.flash_mla.sparse_prefill_fwd(q_fmla, kv_fmla, idx_fmla, d_qk ** -0.5, d_qk, None, None)
+        assert len(out_fmla) == 3 and out_fmla[0].shape == (s_q, h_q, d_qk)
+        assert all(torch.isfinite(t).all() for t in out_fmla), f"Non-finite output from sparse_prefill_fwd (h_q={h_q})"
 
-    s_q_fused = 4096
-    q_fused = torch.randn((s_q_fused, h_q, d_qk), dtype=torch.bfloat16, device=dev)
-    idx_fused = torch.arange(topk, dtype=torch.int32, device=dev).view(1, 1, topk).expand(s_q_fused, 1, topk).contiguous()
-    pos_fused = torch.arange(s_q_fused, dtype=torch.int32, device=dev)
-    cos_sin = torch.zeros((s_q_fused, 64), dtype=torch.float32, device=dev)
-    cos_sin[:, :32] = 1.0
-    out_fp8, out_sf, max_logits, lse = torch.ops.flash_mla.fused_norm_rope_attn_rope_cast_fwd(
-        q_fused, kv_fmla, idx_fused, d_qk ** -0.5, d_qk, None, None,
-        False, 1e-6, pos_fused, False, 64, cos_sin,
-        8, 32, True, True, True,
-    )
-    torch.npu.synchronize()
-    assert out_fp8.shape == (s_q_fused, 8, (h_q // 8) * d_qk)
-    assert torch.isfinite(max_logits).all() and torch.isfinite(lse).all()
-    assert (out_sf[2048:] != 0).all(), "Missing SF transpose output past first 32-core iteration (s_q >= 2048)"
+        s_q_fused = 4096
+        q_fused = torch.randn((s_q_fused, h_q, d_qk), dtype=torch.bfloat16, device=dev)
+        idx_fused = torch.arange(topk, dtype=torch.int32, device=dev).view(1, 1, topk).expand(s_q_fused, 1, topk).contiguous()
+        pos_fused = torch.arange(s_q_fused, dtype=torch.int32, device=dev)
+        cos_sin = torch.zeros((s_q_fused, 64), dtype=torch.float32, device=dev)
+        cos_sin[:, :32] = 1.0
+        out_fp8, out_sf, max_logits, lse = torch.ops.flash_mla.fused_norm_rope_attn_rope_cast_fwd(
+            q_fused, kv_fmla, idx_fused, d_qk ** -0.5, d_qk, None, None,
+            False, 1e-6, pos_fused, False, 64, cos_sin,
+            8, 32, True, True, True,
+        )
+        torch.npu.synchronize()
+        assert out_fp8.shape == (s_q_fused, 8, (h_q // 8) * d_qk)
+        assert torch.isfinite(max_logits).all() and torch.isfinite(lse).all()
+        assert (out_sf[sms * 64:] != 0).all(), f"Missing SF transpose output past first {sms}-core wave (h_q={h_q})"
     print(
         f"  [OK] flash_mla_ascend loaded {so} and executed sparse_prefill_fwd + fused_norm_rope_attn_rope_cast_fwd "
-        f"(s_q={s_q_fused}) on {sms}-core A5 NPU ({(time.perf_counter()-t0)*1000:.1f} ms)"
+        f"(h_q=64/128, s_q={s_q_fused}) on full {sms}-core A5 NPU ({(time.perf_counter()-t0)*1000:.1f} ms)"
     )
 
     # 10. TileLang @jit tf32_hc_prenorm_gemm cache-hit check on real A5!
