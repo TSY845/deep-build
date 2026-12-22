@@ -7,7 +7,7 @@ Covers shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
   - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + 1040..32768 step 16)
   - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
   - PR #24148: BF16 MegaGate (1..1024 + 1040..32768 step 16, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
-               (Target 384e/top6 + EP8 EPLB 416e/top6 + DSpark 128e/top3 standalone & shared_base,
+               (Target 384e/top6 + EP8 EPLB 400e/416e/top6 + DSpark 128e/top3 standalone & shared_base,
                 EP8/16/32/64/128, max_tokens 256..32768, low_latency True/False)
   - PR #24482: Non-paged MQA (FP4/FP8) + C1/C2 Paged MQA & Paged Sparse MQA (page=64/128,
                page_stride=67584/36864/18432/compact, blk=8/16, tokens=1/4/8/16/32/64, FP4/FP8, FIRST/REUSE)
@@ -31,6 +31,7 @@ HC_ROUTES = 4
 HC_ITERS = 20
 MOE_INTERMEDIATE = 2304
 TARGET_MOE = (384, 6, 1)
+EPLB_16_TARGET_MOE = (400, 6, 1)  # 384 + 16 redundant experts (EP8 Prefill EPLB recipe)
 EPLB_TARGET_MOE = (416, 6, 1)  # 384 + 32 redundant experts (EP8 Prefill EPLB)
 DSPARK_MOE = (128, 3, 1)
 INDEX_HEADS = 32
@@ -235,6 +236,8 @@ def _build_mega_gate_and_moe_tasks(dg):
         if ranks == 8:
             moe_specs.extend(
                 [
+                    ("target_400", EPLB_16_TARGET_MOE, (0, 0)),
+                    ("dspark_shared_400", DSPARK_MOE, EPLB_16_TARGET_MOE[:2]),
                     ("target_416", EPLB_TARGET_MOE, (0, 0)),
                     ("dspark_shared_416", DSPARK_MOE, EPLB_TARGET_MOE[:2]),
                 ]

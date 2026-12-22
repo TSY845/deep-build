@@ -226,6 +226,29 @@ def test_deepep_source_patch_order(monkeypatch):
     assert SOURCE_PATCHES.index("deepep_cpu_offload.patch") < SOURCE_PATCHES.index("deepep_direct_clos_eid.patch")
 
 
+def test_flashmla_36core_patch_registered_and_clamps_num_sm(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    from build_flash_mla import SOURCE_PATCHES
+
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    patches = manifest["packages"]["flash-mla-ascend"]["patches"]
+    assert SOURCE_PATCHES == tuple(patches)
+    assert "flashmla_36core_compat.patch" in patches
+
+    patch_text = (REPO_ROOT / "patches" / "flashmla_36core_compat.patch").read_text(encoding="utf-8")
+    assert "params.num_sm >= GRID_SHAPE" in patch_text
+    assert "launch_params.num_sm = GRID_SHAPE" in patch_text
+    assert "--patches" in (REPO_ROOT / "scripts" / "build_all.sh").read_text(encoding="utf-8")
+
+
+def test_precompile_tilelang_covers_fp4_index_kv_format():
+    src = (REPO_ROOT / "build" / "precompile_tilelang.py").read_text(encoding="utf-8")
+    assert "FP4_INDEX_KV_FORMAT" in src
+    assert "index_batch_size=b" in src
+    for pair in ("(32, 1)", "(32, 4)", "(64, 1)", "(64, 4)", "(128, 1)"):
+        assert pair in src, f"Missing FP4_INDEX_KV_FORMAT (page_rows, batch)={pair}"
+
+
 def test_compiler_hash_patches_strip_installed_dir_and_canonicalize():
     manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
     for pkg, patch_name, builder in (
@@ -267,30 +290,35 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     for dp, caps in pe.ENGRAM_DP_MAX_TOKENS.items():
         assert 384 in caps, f"Missing Decode mnbt=384 for DeepEP DP{dp}"
 
-    # Verify MegaMoE task emission with a mock DeepGEMM module (covers EP8 416 EPLB, shared_base=416, 32K, low_latency)
+    # Verify MegaMoE task emission with a mock DeepGEMM module (covers EP8 400/416 EPLB, shared_base, 32K, low_latency)
     moe_calls: list[dict] = []
     mock_dg = SimpleNamespace(_C=SimpleNamespace(compile_mega_moe_offline=lambda **kw: moe_calls.append(kw)))
     for name, fn in pg._build_mega_gate_and_moe_tasks(mock_dg):
         if name.startswith("PR24148:MegaMoE["):
             fn()
-    assert len(moe_calls) == 200
-    assert any(
-        c["num_ranks"] == 8 and c["num_experts"] == 416 and c["num_max_tokens_per_rank"] == 32768
-        and c["base_num_experts"] == 0 and c["low_latency"] is False
-        for c in moe_calls
-    )
-    assert any(
-        c["num_ranks"] == 8 and c["num_experts"] == 128 and c["num_max_tokens_per_rank"] == 32768
-        and c["base_num_experts"] == 416 and c["base_num_topk"] == 6 and c["low_latency"] is False
-        for c in moe_calls
-    )
-    assert any(
-        c["num_ranks"] == 8 and c["num_experts"] == 416 and c["num_max_tokens_per_rank"] == 2048
-        and c["low_latency"] is True
-        for c in moe_calls
-    )
-    # EPLB 416 stays scoped to EP8; low_latency=True stays scoped to capacity <= 4096
-    assert all(c["num_ranks"] == 8 for c in moe_calls if c["num_experts"] == 416 or c["base_num_experts"] == 416)
+    assert len(moe_calls) == 232
+    for eplb_experts in (400, 416):
+        assert any(
+            c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 32768
+            and c["base_num_experts"] == 0 and c["low_latency"] is False
+            for c in moe_calls
+        )
+        assert any(
+            c["num_ranks"] == 8 and c["num_experts"] == 128 and c["num_max_tokens_per_rank"] == 32768
+            and c["base_num_experts"] == eplb_experts and c["base_num_topk"] == 6 and c["low_latency"] is False
+            for c in moe_calls
+        )
+        assert any(
+            c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 2048
+            and c["low_latency"] is True
+            for c in moe_calls
+        )
+        # EPLB 400/416 stays scoped to EP8
+        assert all(
+            c["num_ranks"] == 8
+            for c in moe_calls
+            if c["num_experts"] == eplb_experts or c["base_num_experts"] == eplb_experts
+        )
     assert all(not c["low_latency"] for c in moe_calls if c["num_max_tokens_per_rank"] > 4096)
 
     src = (REPO_ROOT / "build" / "precompile_deepgemm.py").read_text(encoding="utf-8")

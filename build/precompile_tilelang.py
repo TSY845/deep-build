@@ -7,9 +7,9 @@ to avoid concurrent `.staging` rename races while utilizing all CI CPU cores.
 
 Covers 100% of TileLang kernels across DeepGEMM, FlashMLA KV, CandidateBlocks, TileKernels Quant & Engram:
   1. deep_gemm.tf32_hc_prenorm_gemm (mhc_mult=4, hidden=5120, bf16/fp32, block_num_tokens=64/128, all aic_cores)
-  2. flashmla_kv (V41_FORMAT 528B & V41_FP4_FORMAT 288B, page_rows=64/128):
+  2. flashmla_kv (V41_FORMAT 528B, V41_FP4_FORMAT 288B, FP4_INDEX_KV_FORMAT 68B, page_rows=32/64/128):
      - store_kv_cache_tl
-     - load_paged_kv_cache_tl (compact + 67584 + 131072 physical page strides for FP4)
+     - load_paged_kv_cache_tl (compact + 67584 + 131072 physical page strides for FP4, plus FP4_INDEX batch=1/4)
      - fused_norm_rope_hadamard_cast_store_kvcache_tl (return_norm=False/True, positions_dtype=int32/int64, all 3 row intervals)
   3. deepinfer_candidate_blocks:
      - candidate_block_max_tl (max_model_len=139264, block_size=8/16)
@@ -224,6 +224,13 @@ def _build_tasks(candidate_blocks_py: Path, *, num_aicore: int, num_vec: int) ->
                                 launch(vals, w, pos, rope, None, out_bf16, None, None, dummy_cache[:, :, 0, :], slots)
 
                         tasks.append(("flashmla_kv", _run_fused))
+
+    # FP4_INDEX_KV_FORMAT loader used by vLLM-Ascend PR #25663 contiguous C2 prefill gather_index()
+    idx_fmt = cache_common.FP4_INDEX_KV_FORMAT
+    for page_rows, batch in ((32, 1), (32, 4), (64, 1), (64, 4), (128, 1)):
+        tasks.append(
+            ("flashmla_kv", lambda f=idx_fmt, pr=page_rows, b=batch: load_paged_kv_cache_tl(f, pr, index_batch_size=b))
+        )
 
     # 3. Candidate blocks (DeepInfer asc/candidate_blocks.py)
     cb = _load_candidate_blocks(candidate_blocks_py)

@@ -27,6 +27,7 @@ from common import (
 
 NPU_ARCH = "dav-3510"
 TORCH_TARGET_VERSION = "0x020a000000000000"  # PyTorch Stable ABI >= 2.10
+SOURCE_PATCHES = ("flashmla_36core_compat.patch",)
 HOST_SOURCES = (
     "csrc/api/api.cpp",
     "csrc/api/sparse_prefill.cpp",
@@ -224,10 +225,20 @@ def compile_flashmla_so(flashmla_src: Path, build_dir: Path, cann: Path) -> Path
     return out_so
 
 
-def build(flashmla_src: Path, deepinfer_src: Path, out_dir: Path, plat: str, patch_rev: str = "") -> Path:
+def build(
+    flashmla_src: Path,
+    deepinfer_src: Path,
+    out_dir: Path,
+    plat: str,
+    patch_rev: str = "",
+    patches_dir: Path | None = None,
+) -> Path:
     manifest = load_manifest()
     spec = manifest["packages"]["flash-mla-ascend"]
     release_tag = manifest["release_tag"]
+
+    if patches_dir is None:
+        patches_dir = Path(__file__).resolve().parent.parent / "patches"
 
     fmla_rev = subprocess.check_output(["git", "-C", str(flashmla_src), "rev-parse", "HEAD"], text=True).strip()
     di_rev = subprocess.check_output(["git", "-C", str(deepinfer_src), "rev-parse", "HEAD"], text=True).strip()
@@ -236,7 +247,13 @@ def build(flashmla_src: Path, deepinfer_src: Path, out_dir: Path, plat: str, pat
     cann = cann_home()
     with tempfile.TemporaryDirectory(prefix="build-flashmla-") as tmp:
         work = Path(tmp)
-        so_path = compile_flashmla_so(flashmla_src, work / "build", cann)
+        checkout = work / "src"
+        shutil.copytree(flashmla_src, checkout, ignore=shutil.ignore_patterns(".git", "build", "*.egg-info"))
+        for patch_name in SOURCE_PATCHES:
+            patch = (patches_dir / patch_name).resolve()
+            run(["git", "apply", str(patch)], cwd=checkout)
+
+        so_path = compile_flashmla_so(checkout, work / "build", cann)
 
         pkg_root = work / "pkg"
         pkg = pkg_root / "flash_mla_ascend"
@@ -280,11 +297,20 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--flashmla-src", type=Path, required=True)
     p.add_argument("--deepinfer-src", type=Path, required=True)
+    p.add_argument("--patches", type=Path, default=None)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--plat", default="manylinux_2_35_aarch64")
     p.add_argument("--patch-rev", default="")
     args = p.parse_args()
-    build(args.flashmla_src.resolve(), args.deepinfer_src.resolve(), args.out.resolve(), args.plat, args.patch_rev)
+    patches_dir = args.patches.resolve() if args.patches is not None else None
+    build(
+        args.flashmla_src.resolve(),
+        args.deepinfer_src.resolve(),
+        args.out.resolve(),
+        args.plat,
+        args.patch_rev,
+        patches_dir=patches_dir,
+    )
     return 0
 
 

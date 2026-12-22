@@ -162,7 +162,7 @@ if wants deep-select-ascend; then
 fi
 if wants flash-mla-ascend; then
   python3 "$REPO_ROOT/build/build_flash_mla.py" \
-    --flashmla-src "$SRC_DIR/FlashMLA" --deepinfer-src "$SRC_DIR/DeepInfer" --out "$OUT_DIR/wheels" --plat "$PLAT" "${PATCH_ARG[@]}"
+    --flashmla-src "$SRC_DIR/FlashMLA" --deepinfer-src "$SRC_DIR/DeepInfer" --patches "$REPO_ROOT/patches" --out "$OUT_DIR/wheels" --plat "$PLAT" "${PATCH_ARG[@]}"
 fi
 if wants tile-kernels; then
   python3 "$REPO_ROOT/build/build_tile_kernels.py" \

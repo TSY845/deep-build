@@ -1,6 +1,6 @@
 {
   "release_tag": "public-release-26-12-a5-cann9.3.0",
-  "patch_rev": "p2",
+  "patch_rev": "p3",
   "target": {
     "hardware": "Ascend950DT",
     "soc_name": "Ascend950DT_9582",
@@ -77,7 +77,9 @@
       "submodules": [],
       "deepinfer_repo": "https://github.com/deepseek-ai/DeepInfer.git",
       "deepinfer_commit": "d585e6542c0571176272d703f03c4807ae901284",
-      "patches": []
+      "patches": [
+        "flashmla_36core_compat.patch"
+      ]
     },
     "tile-kernels": {
       "import_name": "tile_kernels",
