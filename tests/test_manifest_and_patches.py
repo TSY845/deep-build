@@ -290,35 +290,38 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
     for dp, caps in pe.ENGRAM_DP_MAX_TOKENS.items():
         assert 384 in caps, f"Missing Decode mnbt=384 for DeepEP DP{dp}"
 
-    # Verify MegaMoE task emission with a mock DeepGEMM module (covers EP8 400/416 EPLB, shared_base, 32K, low_latency)
+    # Verify MegaMoE task emission with a mock DeepGEMM module (covers EP8 400/416 EPLB, shared_base, 32K, low_latency, fp8xfp4/fp4xfp4)
     moe_calls: list[dict] = []
     mock_dg = SimpleNamespace(_C=SimpleNamespace(compile_mega_moe_offline=lambda **kw: moe_calls.append(kw)))
     for name, fn in pg._build_mega_gate_and_moe_tasks(mock_dg):
         if name.startswith("PR24148:MegaMoE["):
             fn()
-    assert len(moe_calls) == 232
-    for eplb_experts in (400, 416):
-        assert any(
-            c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 32768
-            and c["base_num_experts"] == 0 and c["low_latency"] is False
-            for c in moe_calls
-        )
-        assert any(
-            c["num_ranks"] == 8 and c["num_experts"] == 128 and c["num_max_tokens_per_rank"] == 32768
-            and c["base_num_experts"] == eplb_experts and c["base_num_topk"] == 6 and c["low_latency"] is False
-            for c in moe_calls
-        )
-        assert any(
-            c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 2048
-            and c["low_latency"] is True
-            for c in moe_calls
-        )
-        # EPLB 400/416 stays scoped to EP8
-        assert all(
-            c["num_ranks"] == 8
-            for c in moe_calls
-            if c["num_experts"] == eplb_experts or c["base_num_experts"] == eplb_experts
-        )
+    assert len(moe_calls) == 464
+    for mma_type in ("fp8xfp4", "fp4xfp4"):
+        typed = [c for c in moe_calls if c["mma_type"] == mma_type]
+        assert len(typed) == 232
+        for eplb_experts in (400, 416):
+            assert any(
+                c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 32768
+                and c["base_num_experts"] == 0 and c["low_latency"] is False
+                for c in typed
+            )
+            assert any(
+                c["num_ranks"] == 8 and c["num_experts"] == 128 and c["num_max_tokens_per_rank"] == 32768
+                and c["base_num_experts"] == eplb_experts and c["base_num_topk"] == 6 and c["low_latency"] is False
+                for c in typed
+            )
+            assert any(
+                c["num_ranks"] == 8 and c["num_experts"] == eplb_experts and c["num_max_tokens_per_rank"] == 2048
+                and c["low_latency"] is True
+                for c in typed
+            )
+            # EPLB 400/416 stays scoped to EP8
+            assert all(
+                c["num_ranks"] == 8
+                for c in typed
+                if c["num_experts"] == eplb_experts or c["base_num_experts"] == eplb_experts
+            )
     assert all(not c["low_latency"] for c in moe_calls if c["num_max_tokens_per_rank"] > 4096)
 
     src = (REPO_ROOT / "build" / "precompile_deepgemm.py").read_text(encoding="utf-8")
@@ -438,3 +441,57 @@ def test_deepgemm_a4w4_patch_declared_and_clean():
     patch_text = (REPO_ROOT / "patches" / patch_name).read_text(encoding="utf-8")
     assert "fp4xfp4" in patch_text
     assert "get_symm_buffer_size_for_mega_moe" in patch_text
+    assert "y_fp4" in patch_text
+    assert "fp8_scale_alg" in patch_text
+    assert 'py::arg("base_num_topk") = 0, py::arg("mma_type") = "fp8xfp4"' in patch_text
+    assert "config.is_fp4_act and config.num_max_tokens_per_rank <= 512" in patch_text
+
+
+def test_precompile_deepgemm_emits_mega_mhc_fp4_and_fp8_scale_alg0(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "build"))
+    import precompile_deepgemm as pg
+
+    def _fake_tensor(shape, dtype, stride=None):
+        return SimpleNamespace(shape=tuple(shape), dtype=dtype, stride=tuple(stride) if stride is not None else None)
+
+    fake_torch = SimpleNamespace(
+        int8="int8",
+        int16="int16",
+        float32="float32",
+        bfloat16="bfloat16",
+        float8_e4m3fn="float8_e4m3fn",
+        device=lambda name: contextlib.nullcontext(name),
+        empty=lambda shape, dtype: _fake_tensor(shape, dtype),
+        empty_like=lambda tensor: _fake_tensor(tensor.shape, tensor.dtype, tensor.stride),
+        empty_strided=lambda shape, stride, dtype: _fake_tensor(shape, dtype, stride),
+    )
+    monkeypatch.setattr(pg, "torch", fake_torch, raising=False)
+
+    calls_by_mode: dict[str, list[dict]] = {}
+    for mode in ("bf16", "fp8_routed", "fp8_gemm", "fp4_only", "fp4_fp8_routed_alg0"):
+        recorded: list[dict] = []
+        mock_dg = SimpleNamespace(mega_mhc=lambda *args, **kw: recorded.append(kw))
+        tasks = [(name, fn) for name, fn in pg._build_mega_mhc_tasks(mock_dg) if f"[{mode}," in name]
+        assert tasks, f"Missing MegaMHC precompile tasks for mode={mode}"
+        tasks[0][1]()
+        calls_by_mode[mode] = recorded
+
+    fp4_only = calls_by_mode["fp4_only"][0]
+    assert fp4_only["y_fp8"] is None and fp4_only["y_routed_sf"] is None
+    assert fp4_only["y_fp4"].dtype == "int8" and fp4_only["y_fp4"].shape[1] == pg.HIDDEN_SIZE // 2
+    assert fp4_only["y_fp4_routed_sf"].dtype == "int16"
+    assert "fp8_scale_alg" not in fp4_only
+
+    fp4_fp8 = calls_by_mode["fp4_fp8_routed_alg0"][0]
+    assert fp4_fp8["y_fp8"].dtype == "float8_e4m3fn"
+    assert fp4_fp8["y_routed_sf"].dtype == "int16"
+    assert fp4_fp8["y_fp4"].dtype == "int8"
+    assert fp4_fp8["y_fp4_routed_sf"].dtype == "int16"
+    assert fp4_fp8["fp8_scale_alg"] == 0
+
+    for legacy_mode in ("bf16", "fp8_routed", "fp8_gemm"):
+        legacy = calls_by_mode[legacy_mode][0]
+        assert "y_fp4" not in legacy and "fp8_scale_alg" not in legacy

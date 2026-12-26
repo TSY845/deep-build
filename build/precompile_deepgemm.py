@@ -5,8 +5,8 @@ Covers shapes across all 6 PRs (#24151, #24148, #24606, #24599, #24480, #24482):
   - PR #24599: FlashMLA input projections (C2 & QKV 1..1024 + 1040..32768 step 16, TransformSF,
                WoA/WoB 16..256 single-tile + >256 multi-tile up to 1024+)
   - PR #24480: Replicated BF16 LMHead (vocab=129280, hidden=5120, rows=1..1024 + 1040..32768 step 16)
-  - PR #24151: BF16 MegaMHC (+ FP8 routed & FP8 GEMM handoff, full 1..1024 + prefill buckets)
-  - PR #24148: BF16 MegaGate (1..1024 + 1040..32768 step 16, with/without image_bias & fix_route) & FP8xFP4 MegaMoE
+  - PR #24151: BF16 MegaMHC (+ FP8 routed, FP8 GEMM, FP4-only, and FP4+FP8 scale_alg=0 handoff, 1..1024 + prefill buckets)
+  - PR #24148: BF16 MegaGate (1..1024 + 1040..32768 step 16, with/without image_bias & fix_route) & FP8xFP4/FP4xFP4 MegaMoE
                (Target 384e/top6 + EP8 EPLB 400e/416e/top6 + DSpark 128e/top3 standalone & shared_base,
                 EP8/16/32/64/128, max_tokens 256..32768, low_latency True/False)
   - PR #24482: Non-paged MQA (FP4/FP8) + C1/C2 Paged MQA & Paged Sparse MQA (page=64/128,
@@ -155,7 +155,7 @@ def _build_lmhead_tasks(dg):
 def _build_mega_mhc_tasks(dg):
     tasks = []
     chunk = 64
-    for mode in ("bf16", "fp8_routed", "fp8_gemm"):
+    for mode in ("bf16", "fp8_routed", "fp8_gemm", "fp4_only", "fp4_fp8_routed_alg0"):
         for i in range(0, len(MHC_ROWS), chunk):
             sub_rows = MHC_ROWS[i : i + chunk]
 
@@ -176,18 +176,31 @@ def _build_mega_mhc_tasks(dg):
                         new_post = torch.empty_like(post)
                         new_comb = torch.empty_like(comb)
                         y_bf16 = torch.empty_like(x)
-                        y_fp8 = torch.empty((r, HIDDEN_SIZE), dtype=torch.float8_e4m3fn) if m != "bf16" else None
-                        y_routed_sf = torch.empty((r, HIDDEN_SIZE // 64), dtype=torch.int16) if m == "fp8_routed" else None
+                        has_fp8 = m in ("fp8_routed", "fp8_gemm", "fp4_fp8_routed_alg0")
+                        has_fp4 = m in ("fp4_only", "fp4_fp8_routed_alg0")
+                        y_fp8 = torch.empty((r, HIDDEN_SIZE), dtype=torch.float8_e4m3fn) if has_fp8 else None
+                        y_routed_sf = (
+                            torch.empty((r, HIDDEN_SIZE // 64), dtype=torch.int16)
+                            if m in ("fp8_routed", "fp4_fp8_routed_alg0")
+                            else None
+                        )
                         if m == "fp8_gemm":
                             col_stride = ((r + 3) // 4) * 4
                             y_gemm_sf = torch.empty_strided((r, HIDDEN_SIZE // 64), (1, col_stride), dtype=torch.int16)
                         else:
                             y_gemm_sf = None
+                        extra = {}
+                        if has_fp4:
+                            extra["y_fp4"] = torch.empty((r, HIDDEN_SIZE // 2), dtype=torch.int8)
+                            extra["y_fp4_routed_sf"] = torch.empty((r, HIDDEN_SIZE // 64), dtype=torch.int16)
+                        if m == "fp4_fp8_routed_alg0":
+                            extra["fp8_scale_alg"] = 0
                         dg.mega_mhc(
                             x, res, pre, post, comb, proj, scale, base, HC_ROUTES,
                             1e-20, 1e-6, 2.0, 1e-6, HC_ITERS, gamma, 1e-20, 1.0,
                             new_res, new_pre, new_post, new_comb,
                             y_bf16=y_bf16, y_fp8=y_fp8, y_routed_sf=y_routed_sf, y_gemm_sf=y_gemm_sf,
+                            **extra,
                         )
 
             tasks.append((f"PR24151:MegaMHC[{mode},{sub_rows[0]}..{sub_rows[-1]}]", _mhc_batch))
@@ -247,23 +260,35 @@ def _build_mega_gate_and_moe_tasks(dg):
                 # low_latency=True is only selected for capacity <= 4096 in vLLM/DeepGEMM
                 ll_modes = (True, False) if max_toks <= 4096 else (False,)
                 for ll in ll_modes:
-                    def _moe(rnk=ranks, e=experts, mt=max_toks, k=topk, sh=shared, low_lat=ll, be=base_e, bk=base_k):
-                        dg._C.compile_mega_moe_offline(
-                            num_ranks=rnk,
-                            num_experts=e,
-                            num_max_tokens_per_rank=mt,
-                            num_topk=k,
-                            hidden=HIDDEN_SIZE,
-                            intermediate_hidden=MOE_INTERMEDIATE,
-                            num_shared_experts=sh,
-                            y_is_fp32=False,
-                            has_rms_weight=False,
-                            low_latency=low_lat,
-                            base_num_experts=be,
-                            base_num_topk=bk,
-                        )
+                    for mma_type in ("fp8xfp4", "fp4xfp4"):
+                        def _moe(
+                            rnk=ranks,
+                            e=experts,
+                            mt=max_toks,
+                            k=topk,
+                            sh=shared,
+                            low_lat=ll,
+                            be=base_e,
+                            bk=base_k,
+                            mm=mma_type,
+                        ):
+                            dg._C.compile_mega_moe_offline(
+                                num_ranks=rnk,
+                                num_experts=e,
+                                num_max_tokens_per_rank=mt,
+                                num_topk=k,
+                                hidden=HIDDEN_SIZE,
+                                intermediate_hidden=MOE_INTERMEDIATE,
+                                num_shared_experts=sh,
+                                y_is_fp32=False,
+                                has_rms_weight=False,
+                                low_latency=low_lat,
+                                base_num_experts=be,
+                                base_num_topk=bk,
+                                mma_type=mm,
+                            )
 
-                    tasks.append((f"PR24148:MegaMoE[{tag},ep={ranks},mt={max_toks},ll={int(ll)}]", _moe))
+                        tasks.append((f"PR24148:MegaMoE[{tag},ep={ranks},mt={max_toks},ll={int(ll)},{mma_type}]", _moe))
     return tasks
 
 
