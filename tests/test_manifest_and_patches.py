@@ -297,6 +297,7 @@ def test_precompile_deepgemm_covers_small_qkv_full_lmhead_image_bias_and_transfo
         if name.startswith("PR24148:MegaMoE["):
             fn()
     assert len(moe_calls) == 464
+    assert all(c["mma_type"] != "fp4xfp4_full" for c in moe_calls)
     for mma_type in ("fp8xfp4", "fp4xfp4"):
         typed = [c for c in moe_calls if c["mma_type"] == mma_type]
         assert len(typed) == 232
@@ -440,6 +441,10 @@ def test_deepgemm_a4w4_patch_declared_and_clean():
     assert patch_name in (REPO_ROOT / "build" / "build_deep_gemm.py").read_text(encoding="utf-8")
     patch_text = (REPO_ROOT / "patches" / patch_name).read_text(encoding="utf-8")
     assert "fp4xfp4" in patch_text
+    assert "fp4xfp4_full" in patch_text
+    assert "is_fp4_l2_act" in patch_text
+    assert "bf16_mx_quant_into" in patch_text
+    assert "round_to_e2m1_x2" not in patch_text
     assert "get_symm_buffer_size_for_mega_moe" in patch_text
     assert "y_fp4" in patch_text
     assert "fp8_scale_alg" in patch_text
